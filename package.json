@@ -1,0 +1,31 @@
+{
+  "name": "sermonpresonline",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "bible:index": "node scripts/build-bible-index.mjs",
+    "bible:verify": "node scripts/verify-bible.mjs"
+  },
+  "dependencies": {
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "react-router-dom": "^7.1.0",
+    "vosk-browser": "^0.0.8"
+  },
+  "devDependencies": {
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^18.3.12",
+    "@types/react-dom": "^18.3.0",
+    "@vitejs/plugin-react": "^4.3.3",
+    "jsdom": "^31.3.0",
+    "typescript": "~5.6.0",
+    "vite": "^6.0.1",
+    "vitest": "^3.0.0"
+  }
+}
