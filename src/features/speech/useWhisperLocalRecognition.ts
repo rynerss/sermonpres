@@ -297,7 +297,9 @@ export function useWhisperLocalRecognition({
 
       const chunker = new SpeechChunker({
         sampleRate: WHISPER_SAMPLE_RATE,
-        ...WHISPER_LOCAL_CHUNK_OPTIONS,
+        // Backend-specific chunking: WebGPU can handle longer clips; WebAssembly
+        // needs shorter ones to keep up with real-time speech.
+        ...WHISPER_LOCAL_CHUNK_OPTIONS[sessionPreferredBackendRef.current ?? 'wasm'],
       });
       chunkerRef.current = chunker;
       sourceRef.current = source;

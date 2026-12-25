@@ -29,12 +29,24 @@ export const DEFAULT_WHISPER_MODEL: WhisperLocalModelId = 'base.en';
  * (spoken with a short pause) inside one chunk, and the 2 s overlap helps a
  * reference that straddles a forced max-duration split.
  */
-export const WHISPER_LOCAL_CHUNK_OPTIONS = {
-  preRollMs: 400,
-  silenceFlushMs: 1800,
-  maxChunkMs: 15_000,
-  overlapMs: 2000,
-} as const;
+/**
+ * Chunking for the local engine. Whisper processes a whole clip at once and
+ * charges roughly the same for 3 s or 12 s of audio, so chunks are a little
+ * longer than Groq's; the 1.8 s silence wait keeps "John chapter 3 … verse 16"
+ * (spoken with a short pause) inside one chunk, and the 2 s overlap helps a
+ * reference that straddles a forced max-duration split.
+ *
+ * maxChunkMs is deliberately modest: shorter clips transcribe faster, so
+ * detected references appear sooner. WebGPU (fp16) can absorb slightly longer
+ * clips; WebAssembly (q8) needs shorter ones to keep up with speech.
+ */
+export const WHISPER_LOCAL_CHUNK_OPTIONS: Record<
+  WhisperBackend,
+  { preRollMs: number; silenceFlushMs: number; maxChunkMs: number; overlapMs: number }
+> = {
+  webgpu: { preRollMs: 400, silenceFlushMs: 1800, maxChunkMs: 10_000, overlapMs: 2000 },
+  wasm: { preRollMs: 400, silenceFlushMs: 1800, maxChunkMs: 8_000, overlapMs: 2000 },
+};
 
 /** Quantisation used for each execution backend. */
 export const WHISPER_DTYPE_BY_BACKEND: Record<
