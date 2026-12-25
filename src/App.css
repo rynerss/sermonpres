@@ -803,6 +803,26 @@ button { cursor: pointer; }
 
 .field-row { display: flex; flex-direction: column; }
 
+.groq-form {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+}
+.settings-section select {
+  width: 100%;
+  padding: 0.55rem 0.7rem;
+  border-radius: 10px;
+  border: 1px solid var(--line-strong);
+  background: #fffefb;
+  font-size: 0.9rem;
+  color: var(--ink);
+}
+.settings-section select:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px rgba(180, 83, 9, 0.16);
+}
+
 .bible-picker { display: flex; flex-direction: column; gap: 0.65rem; }
 .picker-count { white-space: nowrap; }
 .api-bible-list {

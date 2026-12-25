@@ -7,6 +7,15 @@ import { idbPutTranslation } from '../bible/db';
 import { makeImportedId, parseTranslationFile, type ImportResult } from '../bible/importer';
 import type { TranslationMeta } from '../bible/types';
 import { loadPresenterPrefs, savePresenterPrefs, type PresenterPrefs } from '../../lib/presenterPrefs';
+import {
+  GROQ_MODELS,
+  groqModelLabel,
+  loadGroqConfig,
+  saveGroqConfig,
+  type GroqConfig,
+} from '../speech/groqConfig';
+import { explainGroqError, verifyGroqKey } from '../speech/groqClient';
+import { loadSpeechEngine } from '../speech/speechEngines';
 
 const API_KEY_STORAGE = 'sermonpres.apiBibleKey.v1';
 
@@ -51,6 +60,71 @@ export default function SettingsView() {
   const [diagCopied, setDiagCopied] = useState(false);
 
   const [presenterPrefs, setPresenterPrefs] = useState<PresenterPrefs>(() => loadPresenterPrefs());
+
+  const [groqConfig, setGroqConfig] = useState<GroqConfig>(() => loadGroqConfig());
+  const [groqKeyDraft, setGroqKeyDraft] = useState(() => loadGroqConfig().apiKey);
+  const [showGroqKey, setShowGroqKey] = useState(false);
+  const [groqTesting, setGroqTesting] = useState(false);
+  const [groqStatus, setGroqStatus] = useState<{ kind: 'ok' | 'warn' | 'info'; text: string } | null>(null);
+
+  const handleSaveGroqKey = () => {
+    const next: GroqConfig = { ...groqConfig, apiKey: groqKeyDraft.trim() };
+    saveGroqConfig(next);
+    setGroqConfig(next);
+    setGroqKeyDraft(next.apiKey);
+    setDiag(prev => (prev ? { ...prev, groqKeySaved: next.apiKey.length > 0, groqModel: next.model } : prev));
+    setGroqStatus(
+      next.apiKey
+        ? { kind: 'ok', text: 'Groq API key saved in this browser.' }
+        : { kind: 'info', text: 'Groq API key removed from this browser.' },
+    );
+  };
+
+  const handleGroqModelChange = (model: GroqConfig['model']) => {
+    const next: GroqConfig = { ...groqConfig, model };
+    setGroqConfig(next);
+    saveGroqConfig(next);
+    setDiag(prev => (prev ? { ...prev, groqModel: model } : prev));
+    setGroqStatus(null);
+  };
+
+  const handleClearGroqKey = () => {
+    const next: GroqConfig = { ...groqConfig, apiKey: '' };
+    setGroqKeyDraft('');
+    setGroqConfig(next);
+    saveGroqConfig(next);
+    setDiag(prev => (prev ? { ...prev, groqKeySaved: false } : prev));
+    setGroqStatus({ kind: 'info', text: 'Groq API key removed from this browser.' });
+  };
+
+  const handleTestGroq = async () => {
+    const key = groqKeyDraft.trim();
+    if (!key) {
+      setGroqStatus({ kind: 'warn', text: 'Enter a Groq API key first.' });
+      return;
+    }
+    setGroqTesting(true);
+    setGroqStatus(null);
+    try {
+      const result = await verifyGroqKey(key, groqConfig.model);
+      if (result.modelAvailable) {
+        setGroqStatus({
+          kind: 'ok',
+          text: `Connected to Groq — ${groqModelLabel(groqConfig.model)} is available with this key.`,
+        });
+      } else {
+        const whisperModels = result.models.filter(id => id.includes('whisper'));
+        setGroqStatus({
+          kind: 'warn',
+          text: `The key works, but ${groqModelLabel(groqConfig.model)} was not listed for this account. Available Whisper models: ${whisperModels.join(', ') || 'none'}.`,
+        });
+      }
+    } catch (err) {
+      setGroqStatus({ kind: 'warn', text: explainGroqError(err) });
+    } finally {
+      setGroqTesting(false);
+    }
+  };
 
   const runDiagnostics = async () => {
     setDiagBusy(true);
@@ -108,6 +182,9 @@ export default function SettingsView() {
     if (diag.permission === 'denied') diagIssues.push('Microphone permission is blocked for this site. Allow it from the icon in the address bar.');
     if (!diag.voskSupported) diagIssues.push('This browser lacks one of Web Workers, WebAssembly, Web Audio or microphone access needed by the Vosk offline engine.');
     if (diag.voskModel === 'missing') diagIssues.push('The Vosk model file is missing from this deployment. Publish public/models/vosk-model-small-en-us-0.15.tar.gz with the app.');
+    if (!diag.online) diagIssues.push('This device is offline: Groq Whisper (cloud) will not work until you reconnect. Vosk (offline) still works.');
+    if (diag.groqKeySaved && diag.groqApi === 'unreachable') diagIssues.push('Groq API (api.groq.com) is not reachable from this browser. Check your network or content blocker, or use Vosk (offline).');
+    if (loadSpeechEngine() === 'groq' && !diag.groqKeySaved) diagIssues.push('Groq Whisper is selected on the Listen page but no Groq API key is saved. Save a key below, or switch to Offline (Vosk) on the Listen page.');
     if (diag.embeddedFrame) diagIssues.push('This page is running inside an iframe; embedded views often block microphone access. Open it in its own browser tab.');
   }
 
@@ -439,12 +516,103 @@ export default function SettingsView() {
           )}
         </section>
 
+        <section className="panel settings-section groq-config">
+          <h2>Groq Whisper transcription <span className="section-tag">Cloud · API key</span></h2>
+          <p className="muted small">
+            Groq’s Whisper Large v3 transcribes speech in the cloud with high accuracy. Pick <strong>Groq</strong> in the
+            speech engine selector on the Listen page to use it. Short speech clips (about 1–10 seconds, silence is never
+            sent) are uploaded from this device to Groq; SermonPres has no server and stores no recordings. Internet
+            access and your own Groq API key are required.
+          </p>
+          <form
+            className="groq-form"
+            onSubmit={e => {
+              e.preventDefault();
+              handleSaveGroqKey();
+            }}
+          >
+            <div className="field-row">
+              <label htmlFor="groq-key" className="field-label">Groq API key</label>
+              <div className="typed-row">
+                <input
+                  id="groq-key"
+                  type={showGroqKey ? 'text' : 'password'}
+                  value={groqKeyDraft}
+                  onChange={e => setGroqKeyDraft(e.target.value)}
+                  placeholder="gsk_…"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+                <button
+                  type="button"
+                  className="btn btn-outline btn-small"
+                  onClick={() => setShowGroqKey(s => !s)}
+                  aria-pressed={showGroqKey}
+                >
+                  {showGroqKey ? 'Hide' : 'Show'}
+                </button>
+              </div>
+              <p className="muted small">
+                Create a key at <span className="mono">console.groq.com/keys</span>. It is stored only in this browser
+                and sent only to <span className="mono">api.groq.com</span>.
+              </p>
+            </div>
+            <div className="field-row">
+              <label htmlFor="groq-model" className="field-label">Whisper model</label>
+              <select
+                id="groq-model"
+                value={groqConfig.model}
+                onChange={e => handleGroqModelChange(e.target.value as GroqConfig['model'])}
+              >
+                {GROQ_MODELS.map(m => (
+                  <option key={m.id} value={m.id}>
+                    {m.label} — {m.description}
+                  </option>
+                ))}
+              </select>
+            </div>
+            {groqStatus && (
+              <p
+                className={`inline-note small-note ${groqStatus.kind === 'ok' ? 'success' : groqStatus.kind === 'warn' ? 'warn' : ''}`}
+                role={groqStatus.kind === 'warn' ? 'alert' : 'status'}
+              >
+                {groqStatus.text}
+              </p>
+            )}
+            <div className="preview-actions">
+              <button type="submit" className="btn btn-primary btn-small">
+                Save key
+              </button>
+              <button
+                type="button"
+                className="btn btn-outline btn-small"
+                onClick={() => void handleTestGroq()}
+                disabled={groqTesting}
+              >
+                {groqTesting ? 'Testing…' : 'Test key'}
+              </button>
+              {groqConfig.apiKey && (
+                <button type="button" className="btn btn-ghost btn-small" onClick={handleClearGroqKey}>
+                  Remove key
+                </button>
+              )}
+            </div>
+          </form>
+          <p className="muted small">
+            List pricing is about $0.111 per audio hour for Whisper Large v3 ($0.04 for Turbo), with a 10-second minimum
+            billed per request. Free Groq accounts have strict rate limits (requests per minute and per day) — check your
+            Groq console; for long services use Vosk (offline) or a paid Groq plan.
+          </p>
+        </section>
+
         <section className="panel settings-section">
           <h2>Speech diagnostics <span className="section-tag">Mic &amp; recognition check</span></h2>
           <p className="muted small">
-            Live listening uses Vosk (offline) — speech recognition runs entirely on this device via WebAssembly with a
-            bundled 41 MB English model. No internet is needed. For reliable live results, open SermonPres directly in a
-            desktop browser (not inside an in-app or embedded browser) and allow microphone permission.
+            Live listening can use <strong>Vosk (offline)</strong> — recognition runs entirely on this device via
+            WebAssembly with a bundled 41 MB English model, no internet needed — or <strong>Groq Whisper large-v3
+            (cloud)</strong>, which sends short speech clips to Groq using your API key. For reliable live results, open
+            SermonPres directly in a desktop browser (not inside an in-app or embedded browser) and allow microphone
+            permission.
           </p>
           {diag && (
             <ul className="diag-list">
@@ -469,6 +637,26 @@ export default function SettingsView() {
                     ? 'Found on this server'
                     : diag.voskModel === 'missing'
                       ? 'Missing'
+                      : 'Could not check'}
+                </strong>
+              </li>
+              <li>
+                <span>Groq Whisper API key</span>
+                <strong className={diag.groqKeySaved ? 'diag-ok' : ''}>
+                  {diag.groqKeySaved ? `Saved (${groqModelLabel(diag.groqModel)})` : 'Not saved'}
+                </strong>
+              </li>
+              <li>
+                <span>Groq API reachability</span>
+                <strong
+                  className={
+                    diag.groqApi === 'reachable' ? 'diag-ok' : diag.groqApi === 'unreachable' ? 'diag-bad' : ''
+                  }
+                >
+                  {diag.groqApi === 'reachable'
+                    ? 'Reachable'
+                    : diag.groqApi === 'unreachable'
+                      ? 'Not reachable'
                       : 'Could not check'}
                 </strong>
               </li>
@@ -537,10 +725,14 @@ export default function SettingsView() {
             WebAssembly. The English model is bundled at <span className="mono">models/vosk-model-small-en-us-0.15.tar.gz</span>
             (about 41 MB, downloaded once when you first start it). Audio never leaves the browser; works best in a
             quiet room with a close microphone.</li>
+            <li><strong>Groq Whisper large-v3 (cloud)</strong> records short speech-only clips in the browser (16 kHz mono
+            WAV, up to about 10 seconds each, overlapping slightly) and sends them to Groq for transcription. Audio leaves
+            this device and goes to Groq; internet access and your Groq API key are required. Whisper is not streaming,
+            so expect a few seconds of delay before each phrase appears under “Heard”.</li>
             <li>Use <strong>Mic check</strong> on the Listen page to pick a microphone and confirm it hears you (live
             level meter) before starting. Both engines use the selected microphone directly.</li>
-            <li>Recognition runs continuously. Reference detection and topic matching happen locally in this page either
-            way.</li>
+            <li>Recognition runs continuously while listening. Reference detection and topic matching happen locally in
+            this page either way.</li>
             <li>If a microphone isn’t available, type what the preacher said into the box on the Listen page — detection
             works the same way.</li>
             <li>Verse history and settings are stored in <span className="mono">localStorage</span>; imported Bible text

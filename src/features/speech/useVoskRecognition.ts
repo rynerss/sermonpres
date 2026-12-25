@@ -1,6 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Model as VoskModel, VoskRecognizer } from 'vosk-browser';
-import { MIC_DEVICE_KEY } from './useMicCheck';
+import {
+  abortError,
+  explainMicError,
+  isAbortError,
+  openMicrophoneStream,
+  resampleFloat32,
+} from './audioUtils';
 import {
   getAudioContextCtor,
   isVoskSupported,
@@ -37,62 +43,6 @@ export interface UseVoskRecognitionResult {
 
 /** The loaded Vosk model is reused for the lifetime of the page (loads are slow). */
 let cachedModel: VoskModel | null = null;
-
-function abortError(): Error {
-  try {
-    return new DOMException('Aborted', 'AbortError');
-  } catch {
-    const err = new Error('Aborted');
-    err.name = 'AbortError';
-    return err;
-  }
-}
-
-function isAbortError(err: unknown): boolean {
-  return !!err && typeof err === 'object' && (err as { name?: string }).name === 'AbortError';
-}
-
-/** Linear-interpolation resample of a Float32Array from one sample rate to another. */
-function resampleFloat32(
-  input: Float32Array,
-  inputRate: number,
-  outputRate: number,
-): Float32Array {
-  if (inputRate === outputRate) return input;
-  const ratio = inputRate / outputRate;
-  const outputLength = Math.floor(input.length / ratio);
-  const output = new Float32Array(outputLength);
-  for (let i = 0; i < outputLength; i++) {
-    const srcPos = i * ratio;
-    const idx0 = Math.floor(srcPos);
-    const idx1 = Math.min(idx0 + 1, input.length - 1);
-    const frac = srcPos - idx0;
-    output[i] = input[idx0] * (1 - frac) + input[idx1] * frac;
-  }
-  return output;
-}
-
-export function explainVoskMicError(err: unknown): string {
-  const name = err && typeof err === 'object' ? (err as { name?: string }).name ?? '' : '';
-  switch (name) {
-    case 'NotAllowedError':
-    case 'PermissionDeniedError':
-    case 'SecurityError':
-      return 'Microphone access was blocked. Allow microphone permission for this site (icon in the address bar), then click Start listening again.';
-    case 'NotFoundError':
-    case 'DevicesNotFoundError':
-      return 'No microphone was found. Connect one, then click Start listening again — or type what was said below.';
-    case 'NotReadableError':
-    case 'TrackStartError':
-      return 'The microphone could not be opened — another app may be using it. Close that app (or choose another microphone under Mic check), then try again.';
-    case 'OverconstrainedError':
-      return 'The saved microphone is not available. Choose another input under Mic check, then click Start listening again.';
-    case 'AbortError':
-      return 'The microphone request was interrupted. Click Start listening again.';
-    default:
-      return err instanceof Error && err.message ? err.message : 'Could not open the microphone.';
-  }
-}
 
 async function downloadModelBlob(
   url: string,
@@ -232,38 +182,6 @@ async function loadVoskModel(
   }
 }
 
-async function openMicrophoneStream(): Promise<MediaStream> {
-  const md = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
-  if (!md?.getUserMedia) throw Object.assign(new Error('Microphone access is not available here.'), { name: 'NotSupportedError' });
-
-  let saved = '';
-  try {
-    saved = localStorage.getItem(MIC_DEVICE_KEY) ?? '';
-  } catch {
-    saved = '';
-  }
-  const physicalId = saved && saved !== 'default' && saved !== 'communications' ? saved : '';
-  const base: MediaTrackConstraints = {
-    echoCancellation: true,
-    noiseSuppression: true,
-    autoGainControl: true,
-    channelCount: 1,
-  };
-  try {
-    return await md.getUserMedia({
-      audio: physicalId ? { ...base, deviceId: { exact: physicalId } } : base,
-      video: false,
-    });
-  } catch (err) {
-    const name = err && typeof err === 'object' ? (err as { name?: string }).name : '';
-    // A remembered device may have been unplugged — fall back to the default input once.
-    if (physicalId && (name === 'OverconstrainedError' || name === 'NotFoundError' || name === 'DevicesNotFoundError')) {
-      return await md.getUserMedia({ audio: base, video: false });
-    }
-    throw err;
-  }
-}
-
 /**
  * On-device continuous speech recognition using Vosk (WASM) in a Web Worker.
  * The bundled English model is downloaded once from this site, prepared in a
@@ -368,7 +286,7 @@ export function useVoskRecognition({
       try {
         stream = await openMicrophoneStream();
       } catch (err) {
-        throw new Error(explainVoskMicError(err));
+        throw new Error(explainMicError(err));
       }
       if (sessionRef.current !== session || !wantRef.current) {
         for (const track of stream.getTracks()) {

@@ -1,12 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import TopBar from '../../components/TopBar';
 import { useApp, type HistoryEntry } from '../../store';
 import { formatReference, referenceKey } from '../bible/reference';
 import type { Reference, Verse } from '../bible/types';
 import { parseReferences, type DetectedReference } from '../detect/referenceParser';
+import { tryEmitBestReference } from '../detect/referenceSelection';
 import { primaryReference, suggestTopics } from '../detect/topicMatcher';
 import { useVoskRecognition } from './useVoskRecognition';
-import { loadSpeechEngine } from './speechEngines';
+import { useGroqRecognition } from './useGroqRecognition';
+import { groqModelLabel, loadGroqConfig } from './groqConfig';
+import {
+  GROQ_ENGINE,
+  VOSK_ENGINE,
+  loadSpeechEngine,
+  saveSpeechEngine,
+  type SpeechEngine,
+} from './speechEngines';
 import MicCheck from './MicCheck';
 
 export interface DisplayedVerse {
@@ -43,6 +53,8 @@ export default function ListenView() {
   const [recent, setRecent] = useState<DisplayedVerse[]>([]);
   const [notice, setNotice] = useState<string | null>(null);
   const [typedInput, setTypedInput] = useState('');
+  const [engine, setEngine] = useState<SpeechEngine>(() => loadSpeechEngine());
+  const [groqConfig, setGroqConfig] = useState(() => loadGroqConfig());
 
   const currentRef = useRef<DisplayedVerse | null>(null);
   currentRef.current = current;
@@ -155,11 +167,10 @@ export default function ListenView() {
       tailRef.current = windowText.slice(-300);
 
       const refs = parseReferences(windowText);
-      const best = refs.filter(r => r.confidence >= 0.6).sort((a, b) => b.confidence - a.confidence)[0];
-      if (best) {
-        emitReference(best.ref, 'reference', { confidence: best.confidence });
-        return;
-      }
+      const hadReference = tryEmitBestReference(refs, candidate =>
+        emitReference(candidate.ref, 'reference', { confidence: candidate.confidence }),
+      );
+      if (hadReference) return;
 
       topicTailRef.current = `${topicTailRef.current} ${text}`.trim().slice(-500);
       const suggestions = suggestTopics(topicTailRef.current);
@@ -177,22 +188,51 @@ export default function ListenView() {
     [emitReference],
   );
 
+  // Refresh the Groq key/model when returning from Settings (another tab or route).
+  useEffect(() => {
+    const refresh = () => setGroqConfig(loadGroqConfig());
+    window.addEventListener('focus', refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
   const voskSpeech = useVoskRecognition({
     onFinal: handleFinal,
     onInterim: setInterim,
   });
+  const groqSpeech = useGroqRecognition({
+    config: groqConfig,
+    onFinal: handleFinal,
+    onInterim: setInterim,
+  });
 
-  const supported = voskSpeech.supported;
-  const listening = voskSpeech.listening;
-  const starting = voskSpeech.starting;
-  const speechError = voskSpeech.error;
-  const start = voskSpeech.start;
-  const stop = voskSpeech.stop;
+  const isGroq = engine === GROQ_ENGINE;
+  const speech = isGroq ? groqSpeech : voskSpeech;
+  const supported = speech.supported;
+  const listening = speech.listening;
+  const starting = speech.starting;
+  const speechError = speech.error;
+  const start = speech.start;
+  const stop = speech.stop;
+  const groqWarning = isGroq ? groqSpeech.warning : null;
 
   const handleMicToggle = () => {
     setNotice(null);
     if (listening || starting) stop();
     else start();
+  };
+
+  const handleEngineChange = (next: SpeechEngine) => {
+    if (next === engine) return;
+    voskSpeech.stop();
+    groqSpeech.stop();
+    setInterim('');
+    setNotice(null);
+    setEngine(next);
+    saveSpeechEngine(next);
   };
 
   const handleTyped = (e: React.FormEvent) => {
@@ -247,29 +287,47 @@ export default function ListenView() {
   };
 
   const errorText = speechError;
+  const groqModelName = groqModelLabel(groqConfig.model);
+  const hasGroqKey = groqConfig.apiKey.length > 0;
 
-  const voskStartingText =
-    voskSpeech.phase === 'loading-model'
-      ? `Loading offline speech model…${voskSpeech.progress !== null ? ` ${voskSpeech.progress}%` : ''}`
-      : voskSpeech.phase === 'starting-audio'
-        ? 'Opening microphone…'
-        : 'Starting offline recognition…';
-  const statusLabel = listening
-    ? 'Listening to the preacher'
-    : starting
-      ? voskStartingText
-      : 'Not listening';
-  const statusDetail = supported
-    ? listening
-      ? 'On-device recognition (Vosk) — transcript appears under “Heard”'
+  let statusLabel = 'Not listening';
+  let statusDetail = '';
+  if (isGroq) {
+    if (listening) statusLabel = groqSpeech.transcribing ? 'Listening — transcribing…' : 'Listening to the preacher';
+    else if (starting) statusLabel = 'Opening microphone…';
+    statusDetail = supported
+      ? listening
+        ? `Cloud transcription (Groq ${groqModelName}) — speech clips are sent to Groq`
+        : starting
+          ? `Opening the microphone for Groq ${groqModelName}…`
+          : `Groq ${groqModelName} (cloud) • needs internet + API key`
+      : 'Cloud recognition is not available here';
+  } else {
+    const voskStartingText =
+      voskSpeech.phase === 'loading-model'
+        ? `Loading offline speech model…${voskSpeech.progress !== null ? ` ${voskSpeech.progress}%` : ''}`
+        : voskSpeech.phase === 'starting-audio'
+          ? 'Opening microphone…'
+          : 'Starting offline recognition…';
+    statusLabel = listening
+      ? 'Listening to the preacher'
       : starting
-        ? 'The 41 MB English model is loaded once; this device does the recognizing.'
-        : 'Vosk offline • audio stays on this device'
-    : 'Offline recognition is not available here';
+        ? voskStartingText
+        : 'Not listening';
+    statusDetail = supported
+      ? listening
+        ? 'On-device recognition (Vosk) — transcript appears under “Heard”'
+        : starting
+          ? 'The 41 MB English model is loaded once; this device does the recognizing.'
+          : 'Vosk offline • audio stays on this device'
+      : 'Offline recognition is not available here';
+  }
   const startButtonLabel = listening
     ? 'Stop listening'
     : starting
-      ? 'Cancel loading…'
+      ? isGroq
+        ? 'Cancel…'
+        : 'Cancel loading…'
       : 'Start listening';
 
   return (
@@ -278,6 +336,37 @@ export default function ListenView() {
       <main className="listen-grid">
         <section className="panel listen-panel" aria-label="Listening controls">
           <div className="eyebrow">Live listening</div>
+
+          <div className="engine-picker">
+            <div className="engine-toggle" role="group" aria-label="Speech recognition engine">
+              <button
+                type="button"
+                className={`engine-option ${!isGroq ? 'is-active' : ''}`}
+                aria-pressed={!isGroq}
+                onClick={() => handleEngineChange(VOSK_ENGINE)}
+              >
+                Offline <span className="engine-tag">Vosk</span>
+              </button>
+              <button
+                type="button"
+                className={`engine-option ${isGroq ? 'is-active' : ''}`}
+                aria-pressed={isGroq}
+                onClick={() => handleEngineChange(GROQ_ENGINE)}
+              >
+                Groq <span className="engine-tag">Whisper large-v3</span>
+              </button>
+            </div>
+            <p className="muted small engine-hint">
+              {isGroq
+                ? `Cloud transcription with Groq ${groqModelName}: speech clips are sent from this device to Groq (internet + API key required).`
+                : 'On-device transcription with Vosk: audio stays in this browser; the 41 MB English model downloads once.'}
+            </p>
+            {isGroq && !hasGroqKey && (
+              <p className="inline-note small-note">
+                Groq needs an API key. <Link to="/settings">Add it in Settings</Link> — or switch to Offline.
+              </p>
+            )}
+          </div>
 
           <div className="mic-row">
             <button
@@ -300,14 +389,19 @@ export default function ListenView() {
 
           {!supported && (
             <p className="inline-note warn">
-              Offline recognition needs Web Workers, WebAssembly, Web Audio and microphone access. Open this page directly in a modern browser on https:// or localhost — or type what was said below.
+              {isGroq
+                ? 'Groq Whisper needs microphone access, Web Audio and fetch on https:// or localhost. Open this page directly in a modern browser — or switch to Offline (Vosk).'
+                : 'Offline recognition needs Web Workers, WebAssembly, Web Audio and microphone access. Open this page directly in a modern browser on https:// or localhost — or type what was said below.'}
             </p>
           )}
           {errorText && (
             <p className="inline-note warn" role="alert">{errorText}</p>
           )}
+          {groqWarning && listening && (
+            <p className="inline-note small-note" role="status">{groqWarning}</p>
+          )}
 
-          {voskSpeech.phase === 'loading-model' && (
+          {!isGroq && voskSpeech.phase === 'loading-model' && (
             <div
               className="model-progress"
               role="progressbar"
@@ -333,10 +427,15 @@ export default function ListenView() {
                 (listening
                   ? 'Listening… speak or read a reference aloud.'
                   : starting
-                    ? 'Preparing speech recognition…'
+                    ? isGroq
+                      ? 'Opening microphone…'
+                      : 'Preparing speech recognition…'
                     : 'Start listening, or type what was said below.')}
             </p>
             {listening && interim && <span className="interim-tag">interim</span>}
+            {isGroq && listening && groqSpeech.transcribing && (
+              <span className="interim-tag">transcribing clip…</span>
+            )}
           </div>
 
           <form className="typed-form" onSubmit={handleTyped}>

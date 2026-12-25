@@ -2,7 +2,7 @@
 
 **Live Scripture detection for preaching.** SermonPres listens to a preacher (or accepts typed/pasted text), detects spoken Bible references and topical verse suggestions, and displays the passage in KJV, WEB, NKJV, or your own preferred version — with a synced presenter/projector window.
 
-Everything runs locally in the browser. There is no backend and no account.
+Reference detection, Bible lookup, history and presenter sync all run locally in the browser. There is no app backend and no account. Speech recognition can run **on-device with Vosk (offline)** or **in the cloud with Groq Whisper large-v3** using your own API key.
 
 ## Quick start
 
@@ -24,10 +24,31 @@ npm run preview
 
 | Area | What it does |
 | --- | --- |
-| **Listen** (`#/`) | Start/stop continuous speech recognition (with a "starting microphone…" state), run a **Mic check** to pick an input and watch a live level meter, see the interim transcript, type or paste text as a fallback, and view the current verse card plus the session's recent verses. Switch translation from the header of the stage. |
-| **Presenter** (`#/present`) | A full-screen, large-type projector view opened via **Open Presenter ↗** or `window.open`. Syncs live over `BroadcastChannel`. `Space` blanks the screen, `↑/↓` or `+/-` resize text, `0` resets. |
+| **Listen** (`#/`) | Pick the speech engine (**Offline — Vosk** or **Groq — Whisper large-v3**), start/stop continuous listening with explicit starting/transcribing states, run a **Mic check** to choose an input and watch a live level meter, see the transcript under "Heard", type or paste text as a fallback, and view the current verse card plus the session's recent verses. Switch translation from the header of the stage. |
+| **Presenter** (`#/present`) | A full-screen, large-type projector view opened via **Open Presenter ↗** or `window.open`. Syncs live over `BroadcastChannel`. `Space` blanks the screen, `↑/↓` or `+/-` resize text, `0` resets. Appearance (background, text/accent colors, font size) is configurable in Settings and updates live. |
 | **History** (`#/history`) | Timestamped verse detections (spoken references and suggested topics), stored in this browser, with per-item delete and clear all. |
-| **Settings** (`#/settings`) | Choose the active translation, connect API.Bible for NKJV/other licensed versions, import a Bible file, and review listening notes. |
+| **Settings** (`#/settings`) | Choose the active translation, add a Groq API key and Whisper model, connect API.Bible for NKJV/other licensed versions, import a Bible file, configure presenter appearance, and review speech diagnostics and listening notes. |
+
+### Speech recognition engines
+
+Pick the engine at the top of the Listen page. The choice is remembered in this browser. If no engine choice has been saved yet, Groq is selected automatically when a Groq API key exists; otherwise Offline (Vosk) is used. Switching engines stops whichever engine was running.
+
+**Offline — Vosk**
+
+- Runs English speech recognition on-device in a Web Worker using WebAssembly and the bundled model `public/models/vosk-model-small-en-us-0.15.tar.gz` (about 41 MB, downloaded once per page load and reused while the page stays open; normal browser caching can avoid repeat downloads).
+- Audio never leaves the browser, and recognition works without an internet connection once the app and model files are available locally.
+- Words appear under "Heard" as interim text while you speak; each completed phrase is finalized and passed to reference detection.
+- Needs a secure context (`https://` or `localhost`), microphone permission, Web Workers, WebAssembly and Web Audio.
+
+**Groq — Whisper large-v3 (cloud)**
+
+- Uses Groq's OpenAI-compatible transcription API (`https://api.groq.com/openai/v1/audio/transcriptions`) with `whisper-large-v3` by default, or optionally `whisper-large-v3-turbo` (choose the model in Settings).
+- Audio is captured in the browser, resampled to 16 kHz mono and encoded as WAV. An energy VAD keeps ~0.4 s of pre-roll, uploads only speech chunks (never silence), flushes after ~0.9 s of silence or ~10 s of continuous speech, and repeats a ~1 s overlap at long-speech boundaries. Uploads run one at a time; repeated words at chunk boundaries are removed before text reaches reference detection.
+- Whisper is not a streaming API, so expect a few seconds of delay after a phrase. While a clip is uploading, the status pill shows "Listening — transcribing…".
+- Needs internet access and your own Groq API key. Add it in **Settings → Groq Whisper transcription**: the field is password-style with **Show/Hide**, **Save key** stores it, **Test key** validates it against `GET https://api.groq.com/openai/v1/models` without spending transcription quota, and **Remove key** deletes it. The key and model are stored only in this browser (`localStorage`).
+- **Pricing and limits** (as listed by Groq in December 2026 — check your Groq console for current terms): Whisper Large v3 is about **$0.111 per audio hour**, Whisper Large v3 Turbo about **$0.04 per audio hour**, with a **10-second minimum billed per request**. Free accounts are rate-limited; Groq's documented free-tier limits have been 10 requests/minute, 100 requests/day and 1,800 audio-seconds/hour. For long services, use Offline (Vosk) or a paid Groq plan.
+- **Privacy:** while Groq is selected, short speech clips are sent from this device to Groq for transcription. SermonPres has no backend, stores no audio or transcripts, and sends nothing else to Groq. Use Offline (Vosk) when audio must stay on the device.
+- **Failures are explicit:** starting without a key or while offline explains the problem immediately. HTTP 401/403 stops listening with a "key rejected" message; HTTP 429 honors a short `Retry-After` (up to 12 s) or stops with the wait time and rate-limit advice; network errors, request timeouts (30 s) and 5xx responses retry twice with backoff and then stop with a clear message; 400/413 report the problem. **Stop listening** cancels any in-flight request and returns to idle. The typed/pasted input always works regardless of engine state.
 
 ### Reference detection ("get the Bible verse accurately first")
 
@@ -106,46 +127,53 @@ The Listen panel includes a **Mic check** control:
 
 1. Open the **Microphone to test** dropdown (defaults to the system default microphone) and pick an input. The list fills in with device names once the browser has microphone permission.
 2. Click **Test mic**. The browser asks for microphone permission the first time; a level meter and status line appear.
-3. Speak — the meter moves and the status changes to "Sound detected — your microphone is working." If it stays flat, pick another input or check that the mic is not muted/in use by another app.
+3. Speak — the meter moves and the status changes to "Sound detected — your microphone is working." If it stays flat, pick another input or check that the mic is not muted or in use by another app.
 
 Notes:
 
-- This confirms the microphone hardware and input level. Speech-to-text is confirmed separately by **Start listening**: the status pill shows "Starting microphone & recognition…" and then "Listening to the preacher", and words appear in the **Heard** box.
-- The Web Speech API always captures from the browser's default microphone and does not let a page switch the recognition input directly. Use the Mic check dropdown to find a working device, then set it as the system default input (or choose it in the browser's site microphone settings) if live listening stays silent.
-- The chosen test device is remembered in this browser. Errors (permission blocked, no microphone, device busy, disconnected mid-test) are shown inline.
+- This confirms the microphone hardware and input level. Speech-to-text is confirmed separately by **Start listening**: the status pill shows the startup state ("Loading offline speech model…" / "Opening microphone…") and then "Listening to the preacher" (or "Listening — transcribing…" for Groq), and words appear in the **Heard** box.
+- Both speech engines capture from the microphone selected in **Mic check** (remembered in this browser as a device id), with a fallback to the default input if that device is unplugged. There is no need to change the system default input for recognition.
+- Errors (permission blocked, no microphone, device busy, disconnected mid-session) are shown inline rather than leaving the UI stuck.
 
-### If "Start listening" does not start
+### If listening does not start
 
-- The status pill goes "Starting microphone & recognition…" first. If the browser's speech engine never responds within 12 seconds, the app stops waiting, cancels the request and explains what to check instead of hanging on "Starting…".
-- Other failures are detected automatically: recognition ending without starting (typical of in-app/embedded browsers), microphone permission blocked, no microphone found, and repeated network errors to the speech service (retried with 1s / 2s / 4s back-off, then reported).
-- **Settings → Speech diagnostics** shows the browser, whether `SpeechRecognition` and `getUserMedia` exist, microphone permission state, the number of audio inputs, online status, secure-context status and whether the page is inside an iframe. **Run check** refreshes it; **Copy report** puts a plain-text summary on the clipboard for troubleshooting.
+- **Offline (Vosk):** the status shows "Loading offline speech model… n%" while the 41 MB model downloads and initializes, then "Opening microphone…" and "Listening to the preacher". Loading has a 45-second watchdog and can be cancelled with **Cancel loading…**. A missing model file, unsupported browser, blocked microphone, missing/busy device and mid-session disconnect are each reported with an explanation.
+- **Groq (Whisper):** if no key is saved, a note on the Listen page links to Settings and clicking Start explains the missing key. Offline state is checked before starting. Network errors, timeouts and 5xx responses retry twice and then report clearly; a rejected key (401/403) stops listening immediately.
+- **Settings → Speech diagnostics** shows the browser, whether the Vosk offline engine is supported and its model file is reachable, whether a Groq key is saved and which model is selected, whether `api.groq.com` is reachable, microphone permission state, the number of audio inputs, online status, secure-context status and whether the page is inside an iframe. **Run diagnostics** refreshes it; **Copy report** puts a plain-text summary on the clipboard for troubleshooting.
 - Typical causes and fixes:
-  - **Opened inside an in-app preview pane / embedded browser** (chat or IDE preview, WebView): microphone capture is usually blocked there. Open the app directly in desktop Chrome or Edge (`http://localhost:5173/` or the deployed `https://` URL).
-  - **Network blocks Google's speech service**: Chrome's online recognition cannot reach its server. Try another network, or use the typed/pasted input on the Listen page, which runs the same detection locally.
-  - **Permission prompt waiting**: allow the microphone when Chrome asks, then click Start listening again.
-- Chrome and Edge send microphone audio to their speech-recognition service; nothing is stored by SermonPres. The typed/pasted fallback keeps working completely offline.
+  - **Opened inside an in-app preview pane / embedded browser** (chat or IDE preview, WebView): microphone capture is often blocked there. Open the app directly in desktop Chrome or Edge (`http://localhost:5173/` or the deployed `https://` URL).
+  - **`api.groq.com` unreachable or blocked** by a network, firewall or content blocker: allow it, or switch to Offline (Vosk).
+  - **Permission prompt waiting:** allow the microphone when prompted, then click Start listening again.
+  - **No microphone, busy device or unplugged device:** pick another input under Mic check, close the app using the microphone, or reconnect it.
+  - **Typed or pasted input** on the Listen page uses the same local detection and keeps working when speech recognition cannot start.
 
 ## Browser support
 
-- **Live microphone:** Web Speech API (`SpeechRecognition`) — best in **Chrome or Edge** on desktop. Chrome sends audio to its speech service, so live listening needs a network connection. Recognition restarts automatically after pauses, reports permission/microphone errors clearly, and uses a 12-second start watchdog so a blocked engine cannot leave the UI stuck on "Starting…". Verified end-to-end in desktop Chrome: a spoken reference was transcribed, detected and displayed as a verse card.
+- **Live microphone:** verified end-to-end in desktop Chrome (159) on `localhost` with a TTS audio clip fed through a fake microphone. Vosk transcribed and displayed John 3:16 on-device; Groq Whisper large-v3 transcribed two phrases ("Turn with me to John chapter 3 verse 16" and "And then Romans chapter 8 verse 28") and displayed both verse cards. Both engines need `https://` or `localhost`, `getUserMedia` and Web Audio; Vosk additionally needs Web Workers and WebAssembly, while Groq needs `fetch` and FormData.
 - **Fallback:** In any browser (or offline), type or paste what the preacher said into the box on the Listen page — detection is identical.
-- **Mic check:** Needs `navigator.mediaDevices` (Chrome, Edge, Firefox, Safari on `https://` or `localhost`). The level meter measures input locally; no audio is recorded or sent anywhere by the app.
+- **Mic check:** Needs `navigator.mediaDevices` (Chrome, Edge, Firefox, Safari on `https://` or `localhost`). The level meter measures input locally; the test clip is not recorded or sent anywhere.
 - **Presenter window:** `BroadcastChannel`; works across tabs/windows of the same origin. The presenter sends a sync request on load and on focus, so it catches up to the current verse.
-- Speech recognition is English (`en-US`). The detection parser and UI are English.
+- Speech recognition is English (`language=en` for Groq; English model for Vosk). The detection parser and UI are English.
 
 ## Scripts & tests
 
 ```bash
-npm test           # vitest run — parser, topic matcher, importer
+npm test               # vitest run — 165 tests across 9 files
 npm run test:watch
+npm run build          # tsc + vite build
 npm run bible:index
 npm run bible:verify   # structural check of bundled KJV/WEB files
 ```
 
 - `src/features/detect/referenceParser.test.ts` — 104 cases covering positive phrasings, ranges, multi-reference passages, negatives/false positives, and invalid references.
-- `src/features/detect/topicMatcher.test.ts` — validates every curated topic reference and topic detection.
-- `src/features/bible/importer.test.ts` — book resolution and JSON/CSV/TSV import formats.
-- `src/features/speech/useSpeechRecognition.test.tsx` — 13 jsdom cases with a fake `SpeechRecognition`: start/transcript/stop, interim vs final results, automatic restart after silence, network back-off and give-up, never-starting engine, watchdog timeout, cancel-while-starting, handler exceptions, and unsupported browsers.
+- `src/features/detect/topicMatcher.test.ts` — 6 tests validating every curated topic reference and topic detection.
+- `src/features/bible/importer.test.ts` — 12 tests covering book resolution and JSON/CSV/TSV import formats.
+- `src/features/detect/referenceSelection.test.ts` — 5 tests covering newest-reference priority and cooldown fall-through when a sliding transcript window contains several references.
+- `src/features/speech/audioUtils.test.ts` — 6 tests for 16-bit mono WAV encoding, clamping and resampling.
+- `src/features/speech/speechChunker.test.ts` — 7 tests for VAD chunking: silence is never emitted, pre-roll and pause flush, short clicks are discarded, max-length splits carry overlap tails, overlap expiry and uneven input slices.
+- `src/features/speech/transcriptText.test.ts` — 5 tests for boundary overlap deduplication.
+- `src/features/speech/groqConfig.test.ts` — 9 tests for stored config parsing, model labels and prompt construction under the character cap.
+- `src/features/speech/groqClient.test.ts` — 11 tests for multipart transcription requests, API error details, `Retry-After`, key verification, retryability and user-facing error messages.
 
 ## Project layout
 
@@ -153,6 +181,7 @@ npm run bible:verify   # structural check of bundled KJV/WEB files
 public/
   favicon.svg
   bibles/kjv.json, web.json        # bundled public-domain texts
+  models/vosk-model-small-en-us-0.15.tar.gz  # bundled offline Vosk model (~41 MB)
 scripts/
   build-bible-index.mjs            # regenerates verse-count table
   verify-bible.mjs                 # checks bundled Bibles against 66 books / 1189 chapters / 31102 positions
@@ -160,7 +189,7 @@ src/
   main.tsx, App.tsx, App.css       # entry, hash routes, design system
   store.tsx                        # app context: translations meta, active, history
   components/TopBar.tsx
-  lib/presenterWindow.ts
+  lib/presenterWindow.ts, presenterPrefs.ts
   features/
     bible/
       types.ts, books.ts           # Reference/Verse/Passage types; 66 books + aliases
@@ -172,14 +201,22 @@ src/
     detect/
       tokenizer.ts                 # number-word and text tokenizer
       referenceParser.ts           # reference detection engine
+      referenceSelection.ts        # ranks candidates / falls through on cooldown
       topicMatcher.ts              # themed verse suggestions
     speech/
-      useSpeechRecognition.ts      # continuous SpeechRecognition hook + watchdog/retries
-      useSpeechRecognition.test.tsx  # lifecycle/retry/watchdog tests with a fake engine
-      speechDiagnostics.ts         # browser/mic capability snapshot for Settings
-      useMicCheck.ts               # device listing + getUserMedia input-level meter
-      MicCheck.tsx                 # "Mic check" selector, Test mic button, meter
-      ListenView.tsx               # main listen UI + sync broadcaster
+      ListenView.tsx               # main listen UI, engine picker, sync broadcaster
+      speechEngines.ts             # persisted engine choice ('vosk' | 'groq')
+      micConfig.ts                 # persisted microphone device id
+      audioUtils.ts                # mic opening, error text, resampling, WAV encoding
+      useMicCheck.ts, MicCheck.tsx # mic selector, Test mic button, live level meter
+      voskConfig.ts                # Vosk URLs/capability checks
+      useVoskRecognition.ts        # offline Vosk hook (model load, worker, recognition)
+      groqConfig.ts                # Groq endpoints/models, localStorage config, prompt builder
+      groqClient.ts                # transcription request, key test, error mapping
+      speechChunker.ts             # energy VAD -> speech-only WAV chunks with overlap
+      transcriptText.ts            # overlap deduplication between chunks
+      useGroqRecognition.ts        # Groq capture/upload queue/retries/teardown hook
+      speechDiagnostics.ts         # browser/mic/Vosk/Groq diagnostics for Settings
     presenter/PresenterView.tsx    # projector window
     history/HistoryView.tsx
     settings/SettingsView.tsx
@@ -191,10 +228,10 @@ Routes use `HashRouter` so the static build works on any host or subpath without
 
 - **KJV** and **WEB** are public domain; bundled JSON adapted from the `thiagobodruk/bible` repository format.
 - **NKJV** and other modern translations remain the property of their publishers. SermonPres ships no non-public-domain text. You are responsible for ensuring you have the right to use any translation you connect through API.Bible or upload as a file.
-- Stored in `localStorage`: active translation id, translation metadata (including API key if connected), API.Bible key field, and verse history (latest 150 entries). Clear site data to reset.
+- Stored in `localStorage`: active translation id, translation metadata (including API key if connected), API.Bible key field, Groq API key and selected Whisper model (`sermonpres.groq.v1`), speech engine choice (`sermonpres.speechEngine.v1`), chosen microphone device id, presenter appearance preferences, and verse history (latest 150 entries). Clear site data to reset. The Groq key is never part of the repository or build; each user supplies their own.
 - Stored in IndexedDB (`sermonpres` / `translations`): cached KJV/WEB data and imported Bible text.
-- In memory only: API.Bible passage responses for the current session.
-- Audio is handled by the browser's speech recognition; SermonPres itself records nothing and sends nothing to any server.
+- In memory only: API.Bible passage responses and the loaded Vosk model for the current page session.
+- Audio: with **Offline (Vosk)** and **Mic check**, audio stays in the browser. With **Groq (Whisper large-v3)**, short speech-only WAV clips are sent from the browser to `https://api.groq.com/openai/v1/audio/transcriptions` with your key while listening. SermonPres has no server and stores no audio or transcripts; detected reference history is kept only in this browser.
 
 ## Keyboard shortcuts (presenter window)
 

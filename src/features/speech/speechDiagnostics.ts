@@ -1,4 +1,5 @@
 import { getAudioContextCtor, isVoskSupported, VOSK_MODEL_URL } from './voskConfig';
+import { GROQ_MODELS_URL, groqModelLabel, loadGroqConfig } from './groqConfig';
 
 export interface SpeechDiagnostics {
   browser: string;
@@ -8,6 +9,12 @@ export interface SpeechDiagnostics {
   voskSupported: boolean;
   /** whether the bundled Vosk model archive can be reached on this server */
   voskModel: 'available' | 'missing' | 'unknown';
+  /** whether a Groq API key is saved in this browser */
+  groqKeySaved: boolean;
+  /** selected Groq Whisper model id */
+  groqModel: string;
+  /** whether api.groq.com responds from this browser (unauthenticated probe) */
+  groqApi: 'reachable' | 'unreachable' | 'unknown';
   microphoneApi: boolean;
   permission: 'granted' | 'prompt' | 'denied' | 'unknown';
   inputDevices: number;
@@ -80,6 +87,22 @@ async function probeVoskModel(): Promise<SpeechDiagnostics['voskModel']> {
   }
 }
 
+async function probeGroqApi(): Promise<SpeechDiagnostics['groqApi']> {
+  if (typeof fetch !== 'function') return 'unknown';
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) return 'unreachable';
+  const ac = new AbortController();
+  const timer = window.setTimeout(() => ac.abort(), 5000);
+  try {
+    // Unauthenticated on purpose: any HTTP response (typically 401) means the API is reachable.
+    await fetch(GROQ_MODELS_URL, { method: 'GET', signal: ac.signal, cache: 'no-store' });
+    return 'reachable';
+  } catch {
+    return 'unreachable';
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
+
 export async function collectSpeechDiagnostics(): Promise<SpeechDiagnostics> {
   let embeddedFrame = false;
   try {
@@ -91,10 +114,12 @@ export async function collectSpeechDiagnostics(): Promise<SpeechDiagnostics> {
   const workerApi = typeof Worker !== 'undefined';
   const webAssembly = typeof WebAssembly !== 'undefined';
   const audioContext = getAudioContextCtor() !== null;
-  const [permission, inputDevices, voskModel] = await Promise.all([
+  const groqConfig = loadGroqConfig();
+  const [permission, inputDevices, voskModel, groqApi] = await Promise.all([
     queryMicrophonePermission(),
     countInputs(),
     voskSupported ? probeVoskModel() : Promise.resolve<SpeechDiagnostics['voskModel']>('unknown'),
+    probeGroqApi(),
   ]);
   return {
     browser: describeBrowser(navigator.userAgent),
@@ -102,6 +127,9 @@ export async function collectSpeechDiagnostics(): Promise<SpeechDiagnostics> {
     secureContext: !!window.isSecureContext,
     voskSupported,
     voskModel,
+    groqKeySaved: groqConfig.apiKey.length > 0,
+    groqModel: groqConfig.model,
+    groqApi,
     microphoneApi: !!navigator.mediaDevices?.getUserMedia,
     permission,
     inputDevices,
@@ -119,6 +147,8 @@ export function diagnosticsReport(d: SpeechDiagnostics): string {
       : d.voskModel === 'missing'
         ? `missing (expected at ${VOSK_MODEL_URL})`
         : 'unknown';
+  const groqApiLabel =
+    d.groqApi === 'reachable' ? 'reachable' : d.groqApi === 'unreachable' ? 'unreachable (offline or blocked)' : 'unknown';
   return [
     `SermonPres diagnostics — ${new Date().toLocaleString()}`,
     `Browser: ${d.browser}`,
@@ -126,6 +156,8 @@ export function diagnosticsReport(d: SpeechDiagnostics): string {
     `Secure context (https/localhost): ${d.secureContext ? 'yes' : 'no'}`,
     `Vosk offline engine (Worker=${d.workerApi ? 'yes' : 'no'}, WebAssembly=${d.webAssembly ? 'yes' : 'no'}, AudioContext=${d.audioContext ? 'yes' : 'no'}, getUserMedia=${d.microphoneApi ? 'yes' : 'no'}): ${d.voskSupported ? 'available' : 'unavailable'}`,
     `Vosk model file: ${voskModelLabel}`,
+    `Groq Whisper (cloud): ${d.groqKeySaved ? `key saved (${groqModelLabel(d.groqModel)})` : 'no API key saved'}`,
+    `Groq API: ${groqApiLabel}`,
     `Microphone permission: ${d.permission}`,
     `Audio input devices: ${d.inputDevices}`,
     `Inside an iframe: ${d.embeddedFrame ? 'yes' : 'no'}`,

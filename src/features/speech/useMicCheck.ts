@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { MIC_DEVICE_KEY } from './micConfig';
 
-export const MIC_DEVICE_KEY = 'sermonpres.micDeviceId.v1';
+export { MIC_DEVICE_KEY } from './micConfig';
 
 /** Smoothed meter level (0-100) above which input counts as voice/sound. */
 const SPEAK_THRESHOLD = 16;
