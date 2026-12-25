@@ -60,8 +60,10 @@ const threads = crossOriginIsolated ? Math.max(1, Math.min(4, cores)) : 1;
 env.useBrowserCache = true;
 env.useCustomCache = false;
 env.allowLocalModels = false;
-// Every file was pre-cached under its Hugging Face URL, so listening never downloads.
-env.allowRemoteModels = false;
+// allowRemoteModels must be true so Transformers.js can resolve the Hugging Face
+// URLs. With useBrowserCache=true and every file pre-cached under its exact HF
+// URL, lookups hit Cache Storage and never touch the network during listening.
+env.allowRemoteModels = true;
 env.logLevel = LogLevel.ERROR;
 const onnxWasm = (
   env.backends.onnx as unknown as {
