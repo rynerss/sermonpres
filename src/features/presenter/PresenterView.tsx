@@ -8,9 +8,9 @@ export default function PresenterView() {
   const [verse, setVerse] = useState<DisplayedVerse | null>(null);
   const [connected, setConnected] = useState(false);
   const [blank, setBlank] = useState(false);
+  const [prefs, setPrefs] = useState<PresenterPrefs>(loadPresenterPrefs());
   const channelRef = useRef<BroadcastChannel | null>(null);
   const settingsChannelRef = useRef<BroadcastChannel | null>(null);
-  const prefsRef = useRef<PresenterPrefs>(loadPresenterPrefs());
 
   // ---- Verse sync over BroadcastChannel ----
   useEffect(() => {
@@ -41,8 +41,8 @@ export default function PresenterView() {
     settingsChannelRef.current = ch;
     ch.onmessage = ev => {
       if (ev.data?.type === 'presenter-settings') {
-        prefsRef.current = ev.data.prefs;
-        applyStyles(prefsRef.current);
+        setPrefs(ev.data.prefs);
+        applyStyles(ev.data.prefs);
       }
     };
     return () => {
@@ -53,7 +53,7 @@ export default function PresenterView() {
 
   // ---- Apply saved styles on mount ----
   useEffect(() => {
-    applyStyles(prefsRef.current);
+    applyStyles(prefs);
   }, []);
 
   const applyStyles = useCallback((prefs: PresenterPrefs) => {
@@ -94,18 +94,18 @@ export default function PresenterView() {
         setBlank(b => !b);
       } else if (e.key === '+' || e.key === '=' || e.key === 'ArrowUp') {
         e.preventDefault();
-        const next = Math.min(1.6, Math.round((prefsRef.current.fontSize + 0.08) * 100) / 100);
-        prefsRef.current = { ...prefsRef.current, fontSize: next };
-        applyStyles(prefsRef.current);
+        const next = Math.min(1.6, Math.round((prefs.fontSize + 0.08) * 100) / 100);
+        setPrefs({ ...prefs, fontSize: next });
+        applyStyles({ ...prefs, fontSize: next });
       } else if (e.key === '-' || e.key === '_' || e.key === 'ArrowDown') {
         e.preventDefault();
-        const next = Math.max(0.65, Math.round((prefsRef.current.fontSize - 0.08) * 100) / 100);
-        prefsRef.current = { ...prefsRef.current, fontSize: next };
-        applyStyles(prefsRef.current);
+        const next = Math.max(0.65, Math.round((prefs.fontSize - 0.08) * 100) / 100);
+        setPrefs({ ...prefs, fontSize: next });
+        applyStyles({ ...prefs, fontSize: next });
       } else if (e.key === '0') {
         e.preventDefault();
-        prefsRef.current = { ...prefsRef.current, fontSize: 1 };
-        applyStyles(prefsRef.current);
+        setPrefs({ ...prefs, fontSize: 1 });
+        applyStyles({ ...prefs, fontSize: 1 });
       }
     };
     window.addEventListener('keydown', onKey);
@@ -121,7 +121,7 @@ export default function PresenterView() {
   }
 
   const style = {
-    fontSize: `calc(clamp(2rem, 3.6vw, 4.25rem) * ${prefsRef.current.fontSize})`,
+    fontSize: `calc(clamp(2rem, 3.6vw, 4.25rem) * ${prefs.fontSize})`,
   };
 
   return (
@@ -130,18 +130,18 @@ export default function PresenterView() {
         <span className="presenter-brand">SermonPres · Presenter</span>
         <span className="presenter-controls">
           <button type="button" className="presenter-btn" onClick={() => {
-            const next = Math.max(0.65, prefsRef.current.fontSize - 0.08);
-            prefsRef.current = { ...prefsRef.current, fontSize: next };
-            applyStyles(prefsRef.current);
+            const next = Math.max(0.65, prefs.fontSize - 0.08);
+            setPrefs({ ...prefs, fontSize: next });
+            applyStyles({ ...prefs, fontSize: next });
           }} aria-label="Decrease text size">A−</button>
           <button type="button" className="presenter-btn" onClick={() => {
-            prefsRef.current = { ...prefsRef.current, fontSize: 1 };
-            applyStyles(prefsRef.current);
+            setPrefs({ ...prefs, fontSize: 1 });
+            applyStyles({ ...prefs, fontSize: 1 });
           }} aria-label="Reset text size">A</button>
           <button type="button" className="presenter-btn" onClick={() => {
-            const next = Math.min(1.6, prefsRef.current.fontSize + 0.08);
-            prefsRef.current = { ...prefsRef.current, fontSize: next };
-            applyStyles(prefsRef.current);
+            const next = Math.min(1.6, prefs.fontSize + 0.08);
+            setPrefs({ ...prefs, fontSize: next });
+            applyStyles({ ...prefs, fontSize: next });
           }} aria-label="Increase text size">A+</button>
           <button type="button" className="presenter-btn" onClick={() => setBlank(true)}>Blank (Space)</button>
         </span>
