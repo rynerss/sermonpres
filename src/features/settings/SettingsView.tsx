@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import TopBar from '../../components/TopBar';
 import { useApp } from '../../store';
 import { listApiBibles, type ApiBibleOption } from '../bible/apiBible';
@@ -15,9 +16,42 @@ import {
   type GroqConfig,
 } from '../speech/groqConfig';
 import { explainGroqError, verifyGroqKey } from '../speech/groqClient';
-import { loadSpeechEngine } from '../speech/speechEngines';
+import { speechEngineLabel } from '../speech/speechEngines';
+import { isAbortError } from '../speech/audioUtils';
+import {
+  formatWhisperSize,
+  loadWhisperModel,
+  saveWhisperModel,
+  WHISPER_LOCAL_MODELS,
+  whisperModelLabel,
+  whisperModelSizeBytes,
+  type WhisperBackend,
+  type WhisperLocalModelId,
+} from '../speech/whisperLocalConfig';
+import {
+  downloadWhisperModel,
+  getWhisperCacheStatus,
+  removeWhisperModel,
+  syncWhisperReadyHints,
+  type WhisperCacheStatus,
+} from '../speech/whisperLocalModels';
+import {
+  detectWhisperBackend,
+  releaseWhisperPipeline,
+  type WhisperBackendInfo,
+} from '../speech/whisperLocalRuntime';
+import { explainWhisperLocalError } from '../speech/whisperLocalText';
 
 const API_KEY_STORAGE = 'sermonpres.apiBibleKey.v1';
+
+interface WhisperDownloadState {
+  modelId: WhisperLocalModelId;
+  backend: WhisperBackend;
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  filePath: string;
+}
 
 interface ImportPreview {
   filename: string;
@@ -66,6 +100,119 @@ export default function SettingsView() {
   const [showGroqKey, setShowGroqKey] = useState(false);
   const [groqTesting, setGroqTesting] = useState(false);
   const [groqStatus, setGroqStatus] = useState<{ kind: 'ok' | 'warn' | 'info'; text: string } | null>(null);
+
+  const location = useLocation();
+  const [whisperModel, setWhisperModel] = useState<WhisperLocalModelId>(() => loadWhisperModel());
+  const [whisperBackendInfo, setWhisperBackendInfo] = useState<WhisperBackendInfo | null>(null);
+  const [whisperPrimary, setWhisperPrimary] = useState<WhisperCacheStatus | null>(null);
+  const [whisperFallback, setWhisperFallback] = useState<WhisperCacheStatus | null>(null);
+  const [whisperCacheError, setWhisperCacheError] = useState<string | null>(null);
+  const [whisperChecking, setWhisperChecking] = useState(true);
+  const [whisperDownload, setWhisperDownload] = useState<WhisperDownloadState | null>(null);
+  const [whisperNotice, setWhisperNotice] = useState<{ kind: 'ok' | 'warn' | 'info'; text: string } | null>(null);
+  const [whisperTick, setWhisperTick] = useState(0);
+  const whisperAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  const refreshDiag = () => {
+    void collectSpeechDiagnostics().then(result => {
+      if (mountedRef.current) setDiag(result);
+    });
+  };
+
+  const handleWhisperModelChange = (model: WhisperLocalModelId) => {
+    if (model === whisperModel || whisperDownload) return;
+    setWhisperModel(model);
+    saveWhisperModel(model);
+    setWhisperNotice(null);
+    setWhisperTick(t => t + 1);
+    refreshDiag();
+  };
+
+  const handleWhisperDownload = async (modelId: WhisperLocalModelId, backend: WhisperBackend) => {
+    if (whisperDownload || whisperAbortRef.current) return;
+    const ac = new AbortController();
+    whisperAbortRef.current = ac;
+    setWhisperNotice(null);
+    setWhisperDownload({
+      modelId,
+      backend,
+      loadedBytes: 0,
+      totalBytes: whisperModelSizeBytes(modelId, backend),
+      percent: 0,
+      filePath: '',
+    });
+    try {
+      await downloadWhisperModel(modelId, backend, {
+        signal: ac.signal,
+        onProgress: progress => {
+          if (whisperAbortRef.current !== ac) return;
+          setWhisperDownload(prev => (prev ? { ...prev, ...progress } : prev));
+        },
+      });
+      if (whisperAbortRef.current !== ac) return;
+      try {
+        await syncWhisperReadyHints(whisperBackendInfo?.backend ?? backend);
+      } catch {
+        // Cache Storage unavailable; the status refresh below reports it.
+      }
+      if (whisperAbortRef.current !== ac) return;
+      const isFallback = backend === 'wasm' && whisperBackendInfo?.backend === 'webgpu';
+      setWhisperNotice({
+        kind: 'ok',
+        text: isFallback
+          ? `${whisperModelLabel(modelId)} WebAssembly fallback downloaded (${formatWhisperSize(whisperModelSizeBytes(modelId, 'wasm'))}). It is used automatically if WebGPU fails at runtime.`
+          : `${whisperModelLabel(modelId)} is downloaded and ready on this device (${formatWhisperSize(whisperModelSizeBytes(modelId, backend))}). ${
+              whisperBackendInfo?.backend === 'webgpu' ? 'It runs on WebGPU.' : 'It runs with WebAssembly.'
+            } Pick “Whisper local” on the Listen page — it is also selected automatically when no engine was chosen manually.`,
+      });
+    } catch (err) {
+      if (whisperAbortRef.current !== ac) return;
+      if (isAbortError(err) || ac.signal.aborted) {
+        setWhisperNotice({
+          kind: 'info',
+          text: 'Download stopped. Finished files are kept — click Download again to resume.',
+        });
+      } else {
+        setWhisperNotice({ kind: 'warn', text: explainWhisperLocalError(err) });
+      }
+    } finally {
+      if (whisperAbortRef.current === ac) {
+        whisperAbortRef.current = null;
+        if (mountedRef.current) {
+          setWhisperDownload(null);
+          setWhisperTick(t => t + 1);
+          refreshDiag();
+        }
+      }
+    }
+  };
+
+  const handleWhisperCancel = () => {
+    whisperAbortRef.current?.abort();
+  };
+
+  const handleWhisperRemove = async (modelId: WhisperLocalModelId) => {
+    if (whisperDownload) return;
+    setWhisperNotice(null);
+    try {
+      const result = await removeWhisperModel(modelId);
+      await releaseWhisperPipeline();
+      if (!mountedRef.current) return;
+      setWhisperNotice({
+        kind: 'info',
+        text: `Removed ${whisperModelLabel(modelId)} from this browser (${formatWhisperSize(result.freedBytes)} freed).`,
+      });
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setWhisperNotice({ kind: 'warn', text: explainWhisperLocalError(err) });
+    } finally {
+      if (mountedRef.current) {
+        setWhisperTick(t => t + 1);
+        refreshDiag();
+      }
+    }
+  };
 
   const handleSaveGroqKey = () => {
     const next: GroqConfig = { ...groqConfig, apiKey: groqKeyDraft.trim() };
@@ -156,6 +303,80 @@ export default function SettingsView() {
     };
   }, []);
 
+  // Detect the Whisper backend once and keep the cached-model hints honest.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const info = await detectWhisperBackend();
+      if (cancelled) return;
+      setWhisperBackendInfo(info);
+      try {
+        await syncWhisperReadyHints(info.backend);
+      } catch {
+        // Cache Storage unavailable — the status check below explains it.
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      whisperAbortRef.current?.abort();
+      whisperAbortRef.current = null;
+    };
+  }, []);
+
+  // Check which files of the selected Whisper model are cached for this backend.
+  useEffect(() => {
+    if (!whisperBackendInfo) return;
+    let cancelled = false;
+    setWhisperChecking(true);
+    void (async () => {
+      try {
+        const primary = await getWhisperCacheStatus(whisperModel, whisperBackendInfo.backend);
+        const fallback =
+          whisperBackendInfo.backend === 'webgpu' ? await getWhisperCacheStatus(whisperModel, 'wasm') : null;
+        if (cancelled) return;
+        setWhisperPrimary(primary);
+        setWhisperFallback(fallback);
+        setWhisperCacheError(null);
+      } catch (err) {
+        if (cancelled) return;
+        setWhisperPrimary(null);
+        setWhisperFallback(null);
+        setWhisperCacheError(explainWhisperLocalError(err));
+      } finally {
+        if (!cancelled) setWhisperChecking(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [whisperModel, whisperBackendInfo, whisperTick]);
+
+  // Re-check when the page regains focus (e.g. after clearing site data elsewhere).
+  useEffect(() => {
+    const refresh = () => setWhisperTick(t => t + 1);
+    window.addEventListener('focus', refresh);
+    window.addEventListener('storage', refresh);
+    return () => {
+      window.removeEventListener('focus', refresh);
+      window.removeEventListener('storage', refresh);
+    };
+  }, []);
+
+  // "Download it in Settings" on the Listen page links straight to this panel.
+  useEffect(() => {
+    const focus = (location.state as { focus?: string } | null)?.focus;
+    if (focus === 'offline-whisper') {
+      document.getElementById('offline-whisper')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [location.state]);
+
   // Load presenter appearance prefs and broadcast to any open presenter window.
   useEffect(() => {
     setPresenterPrefs(loadPresenterPrefs());
@@ -182,9 +403,11 @@ export default function SettingsView() {
     if (diag.permission === 'denied') diagIssues.push('Microphone permission is blocked for this site. Allow it from the icon in the address bar.');
     if (!diag.voskSupported) diagIssues.push('This browser lacks one of Web Workers, WebAssembly, Web Audio or microphone access needed by the Vosk offline engine.');
     if (diag.voskModel === 'missing') diagIssues.push('The Vosk model file is missing from this deployment. Publish public/models/vosk-model-small-en-us-0.15.tar.gz with the app.');
-    if (!diag.online) diagIssues.push('This device is offline: Groq Whisper (cloud) will not work until you reconnect. Vosk (offline) still works.');
-    if (diag.groqKeySaved && diag.groqApi === 'unreachable') diagIssues.push('Groq API (api.groq.com) is not reachable from this browser. Check your network or content blocker, or use Vosk (offline).');
-    if (loadSpeechEngine() === 'groq' && !diag.groqKeySaved) diagIssues.push('Groq Whisper is selected on the Listen page but no Groq API key is saved. Save a key below, or switch to Offline (Vosk) on the Listen page.');
+    if (!diag.online) diagIssues.push('This device is offline: Groq Whisper (cloud) will not work until you reconnect. Offline Whisper and Vosk still work.');
+    if (diag.groqKeySaved && diag.groqApi === 'unreachable') diagIssues.push('Groq API (api.groq.com) is not reachable from this browser. Check your network or content blocker, or use Whisper local / Vosk (offline).');
+    if (diag.selectedEngine === 'groq' && !diag.groqKeySaved) diagIssues.push('Groq Whisper is selected on the Listen page but no Groq API key is saved. Save a key below, or switch to Whisper local or Vosk on the Listen page.');
+    if (diag.selectedEngine === 'whisper' && diag.whisperModelReady === 'missing') diagIssues.push(`Whisper local is selected on the Listen page, but the ${whisperModelLabel(diag.whisperModel)} model isn't downloaded for this browser yet. Download it under Offline Whisper above, or switch to Vosk on the Listen page.`);
+    if (diag.whisperBackend === 'wasm' && !diag.crossOriginIsolated) diagIssues.push('Cross-origin isolation headers (COOP/COEP) are missing, so the Whisper WebAssembly engine runs single-threaded and may lag behind speech. Serve the app with the headers in vercel.json.');
     if (diag.embeddedFrame) diagIssues.push('This page is running inside an iframe; embedded views often block microphone access. Open it in its own browser tab.');
   }
 
@@ -516,6 +739,187 @@ export default function SettingsView() {
           )}
         </section>
 
+        <section className="panel settings-section offline-whisper" id="offline-whisper">
+          <h2>Offline Whisper transcription <span className="section-tag">On-device · Whisper</span></h2>
+          <p className="muted small">
+            Whisper runs entirely inside this browser — speech never leaves this device, and no API key or internet
+            connection is needed while listening. The model downloads once from Hugging Face and stays in this browser’s
+            cache until you remove it. Pick <strong>Whisper local</strong> in the speech engine selector on the Listen
+            page.
+          </p>
+          {whisperBackendInfo && (
+            <p className="muted small engine-hint">
+              This browser runs Whisper on{' '}
+              <strong>{whisperBackendInfo.backend === 'webgpu' ? 'WebGPU (graphics card)' : 'WebAssembly (CPU)'}</strong>
+              .
+              {whisperBackendInfo.backend === 'webgpu'
+                ? ' If WebGPU is unavailable at runtime, Whisper falls back to the WebAssembly build when it is downloaded.'
+                : whisperBackendInfo.webGpuAvailable
+                  ? ''
+                  : ' WebGPU is not available in this browser, so the smaller quantised WebAssembly build is used.'}
+              {!whisperBackendInfo.crossOriginIsolated &&
+                ' Cross-origin isolation headers are missing, so WebAssembly runs single-threaded (slower).'}
+            </p>
+          )}
+
+          <div className="field-row">
+            <label htmlFor="whisper-model" className="field-label">
+              Offline Whisper model
+            </label>
+            <select
+              id="whisper-model"
+              value={whisperModel}
+              onChange={e => handleWhisperModelChange(e.target.value as WhisperLocalModelId)}
+              disabled={!!whisperDownload || !whisperBackendInfo}
+            >
+              {WHISPER_LOCAL_MODELS.map(m => {
+                const bytes = whisperBackendInfo ? whisperModelSizeBytes(m.id, whisperBackendInfo.backend) : null;
+                return (
+                  <option key={m.id} value={m.id}>
+                    {m.label} — {m.description}
+                    {bytes !== null ? ` (${formatWhisperSize(bytes)} download)` : ''}
+                  </option>
+                );
+              })}
+            </select>
+            <p className="muted small">
+              Base English is the default: fast enough to keep up with live preaching on most laptops and accurate on
+              clean speech. Small English is more accurate with hard book names and background noise, but it is larger
+              and needs a fast GPU to keep up in real time (on WebAssembly it will lag behind speech). Both stay on this
+              device and can be switched at any time.
+            </p>
+          </div>
+
+          {whisperCacheError ? (
+            <p className="inline-note warn" role="alert">
+              {whisperCacheError}
+            </p>
+          ) : !whisperPrimary && whisperChecking ? (
+            <p className="muted small">Checking downloaded models…</p>
+          ) : whisperPrimary ? (
+            <div className="whisper-status">
+              {whisperPrimary.ready ? (
+                <p className="inline-note success small-note" role="status">
+                  Downloaded — ready on this device ({formatWhisperSize(whisperPrimary.totalBytes)}).
+                </p>
+              ) : (
+                <p className="inline-note small-note" role="status">
+                  Not downloaded yet.{' '}
+                  {whisperPrimary.cachedBytes > 0
+                    ? `${formatWhisperSize(whisperPrimary.cachedBytes)} of ${formatWhisperSize(whisperPrimary.totalBytes)} is already cached — the download resumes from there.`
+                    : `One-time download: ${formatWhisperSize(whisperPrimary.totalBytes)}.`}
+                </p>
+              )}
+
+              {whisperBackendInfo?.backend === 'webgpu' && whisperFallback && (
+                <p className="muted small engine-hint">
+                  WebAssembly fallback (used automatically if WebGPU fails):{' '}
+                  {whisperFallback.ready
+                    ? `downloaded (${formatWhisperSize(whisperFallback.totalBytes)}).`
+                    : `not downloaded (${formatWhisperSize(whisperFallback.totalBytes)}).`}
+                </p>
+              )}
+
+              {!whisperDownload && (
+                <div className="preview-actions">
+                  {!whisperPrimary.ready && (
+                    <button
+                      type="button"
+                      className="btn btn-primary btn-small"
+                      onClick={() => void handleWhisperDownload(whisperModel, whisperBackendInfo?.backend ?? 'wasm')}
+                      disabled={!whisperBackendInfo || whisperChecking}
+                    >
+                      {whisperPrimary.cachedBytes > 0
+                        ? `Resume download (${formatWhisperSize(whisperPrimary.totalBytes)})`
+                        : `Download ${whisperModelLabel(whisperModel)} (${formatWhisperSize(whisperPrimary.totalBytes)})`}
+                    </button>
+                  )}
+                  {whisperBackendInfo?.backend === 'webgpu' &&
+                    whisperPrimary.ready &&
+                    whisperFallback &&
+                    !whisperFallback.ready && (
+                      <button
+                        type="button"
+                        className="btn btn-outline btn-small"
+                        onClick={() => void handleWhisperDownload(whisperModel, 'wasm')}
+                      >
+                        Download WebAssembly fallback ({formatWhisperSize(whisperFallback.totalBytes)})
+                      </button>
+                    )}
+                  {(whisperPrimary.ready ||
+                    whisperPrimary.cachedBytes > 0 ||
+                    (whisperFallback?.cachedBytes ?? 0) > 0) && (
+                    <button
+                      type="button"
+                      className="btn btn-ghost btn-small"
+                      onClick={() => void handleWhisperRemove(whisperModel)}
+                    >
+                      Remove downloaded files
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {whisperDownload && (
+            <div className="whisper-download">
+              <div className="whisper-download-head">
+                <span>
+                  Downloading {whisperModelLabel(whisperDownload.modelId)}
+                  {whisperDownload.backend === 'wasm' && whisperBackendInfo?.backend === 'webgpu'
+                    ? ' WebAssembly fallback'
+                    : ''}
+                  …
+                </span>
+                <strong>{whisperDownload.percent}%</strong>
+              </div>
+              <div
+                className="model-progress"
+                role="progressbar"
+                aria-label="Downloading offline Whisper model"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={whisperDownload.percent}
+              >
+                <div
+                  className="model-progress-fill"
+                  style={{ width: `${Math.max(whisperDownload.percent, 2)}%` }}
+                />
+              </div>
+              <div className="whisper-download-meta">
+                <span>
+                  {formatWhisperSize(whisperDownload.loadedBytes)} of {formatWhisperSize(whisperDownload.totalBytes)}
+                  {whisperDownload.filePath ? ` · ${whisperDownload.filePath.split('/').pop()}` : ''}
+                </span>
+                <button type="button" className="btn btn-outline btn-small" onClick={handleWhisperCancel}>
+                  Cancel download
+                </button>
+              </div>
+              <p className="muted small">
+                Keep this tab open while the model downloads. Cancelling keeps the files that already finished, so the
+                next download resumes from them.
+              </p>
+            </div>
+          )}
+
+          {whisperNotice && (
+            <p
+              className={`inline-note small-note ${whisperNotice.kind === 'ok' ? 'success' : whisperNotice.kind === 'warn' ? 'warn' : ''}`}
+              role={whisperNotice.kind === 'warn' ? 'alert' : 'status'}
+            >
+              {whisperNotice.text}
+            </p>
+          )}
+
+          <p className="muted small">
+            Models are ONNX conversions of OpenAI’s Whisper (MIT) published by{' '}
+            <span className="mono">onnx-community</span> on Hugging Face. Only the selected model’s files are downloaded,
+            straight into this browser’s Cache Storage; nothing is uploaded. Removing the files frees the space
+            immediately.
+          </p>
+        </section>
+
         <section className="panel settings-section groq-config">
           <h2>Groq Whisper transcription <span className="section-tag">Cloud · API key</span></h2>
           <p className="muted small">
@@ -601,18 +1005,19 @@ export default function SettingsView() {
           <p className="muted small">
             List pricing is about $0.111 per audio hour for Whisper Large v3 ($0.04 for Turbo), with a 10-second minimum
             billed per request. Free Groq accounts have strict rate limits (requests per minute and per day) — check your
-            Groq console; for long services use Vosk (offline) or a paid Groq plan.
+            Groq console; for long services use Whisper local or Vosk (offline), or a paid Groq plan.
           </p>
         </section>
 
         <section className="panel settings-section">
           <h2>Speech diagnostics <span className="section-tag">Mic &amp; recognition check</span></h2>
           <p className="muted small">
-            Live listening can use <strong>Vosk (offline)</strong> — recognition runs entirely on this device via
-            WebAssembly with a bundled 41 MB English model, no internet needed — or <strong>Groq Whisper large-v3
-            (cloud)</strong>, which sends short speech clips to Groq using your API key. For reliable live results, open
-            SermonPres directly in a desktop browser (not inside an in-app or embedded browser) and allow microphone
-            permission.
+            Live listening works offline with <strong>Whisper local</strong> — OpenAI’s Whisper runs entirely on this
+            device (WebGPU when available, WebAssembly otherwise) after a one-time model download — or with{' '}
+            <strong>Vosk (offline)</strong>, a small bundled 41 MB English model that loads quickly. Optionally,{' '}
+            <strong>Groq Whisper large-v3 (cloud)</strong> sends short speech clips to Groq using your API key. For
+            reliable live results, open SermonPres directly in a desktop browser (not inside an in-app or embedded
+            browser) and allow microphone permission.
           </p>
           {diag && (
             <ul className="diag-list">
@@ -639,6 +1044,62 @@ export default function SettingsView() {
                       ? 'Missing'
                       : 'Could not check'}
                 </strong>
+              </li>
+              <li>
+                <span>Whisper local engine (WebAssembly, Cache Storage, Web Audio)</span>
+                <strong className={diag.whisperSupported ? 'diag-ok' : 'diag-bad'}>
+                  {diag.whisperSupported ? 'Available' : 'Not available'}
+                </strong>
+              </li>
+              <li>
+                <span>Whisper acceleration</span>
+                <strong className={diag.webGpuAvailable ? 'diag-ok' : ''}>
+                  {diag.webGpuAvailable
+                    ? 'WebGPU'
+                    : `WebAssembly (${diag.wasmThreads} thread${diag.wasmThreads === 1 ? '' : 's'}${diag.crossOriginIsolated ? '' : ', not cross-origin isolated'})`}
+                </strong>
+              </li>
+              <li>
+                <span>Offline Whisper model ({whisperModelLabel(diag.whisperModel)})</span>
+                <strong
+                  className={
+                    diag.whisperModelReady === 'ready'
+                      ? 'diag-ok'
+                      : diag.whisperModelReady === 'missing'
+                        ? 'diag-bad'
+                        : ''
+                  }
+                >
+                  {diag.whisperModelReady === 'ready'
+                    ? `Downloaded (${formatWhisperSize(whisperModelSizeBytes(diag.whisperModel, diag.whisperBackend))}, ${diag.whisperBackend === 'webgpu' ? 'WebGPU' : 'WebAssembly'})`
+                    : diag.whisperModelReady === 'missing'
+                      ? 'Not downloaded'
+                      : 'Could not check'}
+                </strong>
+              </li>
+              {diag.whisperBackend === 'webgpu' && (
+                <li>
+                  <span>Whisper WebAssembly fallback</span>
+                  <strong
+                    className={
+                      diag.whisperWasmFallback === 'ready'
+                        ? 'diag-ok'
+                        : diag.whisperWasmFallback === 'missing'
+                          ? 'diag-bad'
+                          : ''
+                    }
+                  >
+                    {diag.whisperWasmFallback === 'ready'
+                      ? 'Downloaded'
+                      : diag.whisperWasmFallback === 'missing'
+                        ? 'Not downloaded'
+                        : 'Could not check'}
+                  </strong>
+                </li>
+              )}
+              <li>
+                <span>Speech engine selected on Listen page</span>
+                <strong>{speechEngineLabel(diag.selectedEngine)}</strong>
               </li>
               <li>
                 <span>Groq Whisper API key</span>
@@ -721,16 +1182,24 @@ export default function SettingsView() {
         <section className="panel settings-section">
           <h2>Listening notes</h2>
           <ul className="notes-list muted small">
-            <li><strong>Vosk (offline)</strong> runs speech recognition entirely on this device in a Web Worker using
-            WebAssembly. The English model is bundled at <span className="mono">models/vosk-model-small-en-us-0.15.tar.gz</span>
-            (about 41 MB, downloaded once when you first start it). Audio never leaves the browser; works best in a
-            quiet room with a close microphone.</li>
+            <li><strong>Whisper local (offline)</strong> runs OpenAI’s Whisper inside a Web Worker on this device, using
+            WebGPU when the browser offers it and WebAssembly otherwise. The Base English model is about 168 MB on
+            WebGPU (80 MB on WebAssembly) and downloads once into this browser’s Cache Storage; Small English is larger
+            (about 412 MB / 252 MB) and more accurate in noise, but needs a fast GPU to keep up. Audio never leaves the
+            browser, and spread-out references are captured better than with Vosk — a short pause between chapter and
+            verse is still one clip. Whisper is not streaming, so expect a few seconds of delay before each phrase
+            appears under “Heard”.</li>
+            <li><strong>Vosk (offline fallback)</strong> runs speech recognition entirely on this device in a Web Worker
+            using WebAssembly. The English model is bundled at{' '}
+            <span className="mono">models/vosk-model-small-en-us-0.15.tar.gz</span> (about 41 MB, downloaded once when you
+            first start it). It loads fast and needs no download, but is less accurate than Whisper on hard book names
+            and noisy rooms.</li>
             <li><strong>Groq Whisper large-v3 (cloud)</strong> records short speech-only clips in the browser (16 kHz mono
             WAV, up to about 10 seconds each, overlapping slightly) and sends them to Groq for transcription. Audio leaves
             this device and goes to Groq; internet access and your Groq API key are required. Whisper is not streaming,
             so expect a few seconds of delay before each phrase appears under “Heard”.</li>
             <li>Use <strong>Mic check</strong> on the Listen page to pick a microphone and confirm it hears you (live
-            level meter) before starting. Both engines use the selected microphone directly.</li>
+            level meter) before starting. All engines use the selected microphone directly.</li>
             <li>Recognition runs continuously while listening. Reference detection and topic matching happen locally in
             this page either way.</li>
             <li>If a microphone isn’t available, type what the preacher said into the box on the Listen page — detection

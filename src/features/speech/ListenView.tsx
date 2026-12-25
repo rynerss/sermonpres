@@ -9,14 +9,29 @@ import { tryEmitBestReference } from '../detect/referenceSelection';
 import { primaryReference, suggestTopics } from '../detect/topicMatcher';
 import { useVoskRecognition } from './useVoskRecognition';
 import { useGroqRecognition } from './useGroqRecognition';
+import {
+  useWhisperLocalRecognition,
+  WHISPER_LOCAL_UNSUPPORTED_MESSAGE,
+} from './useWhisperLocalRecognition';
 import { groqModelLabel, loadGroqConfig } from './groqConfig';
 import {
   GROQ_ENGINE,
   VOSK_ENGINE,
+  WHISPER_ENGINE,
   loadSpeechEngine,
   saveSpeechEngine,
   type SpeechEngine,
 } from './speechEngines';
+import {
+  formatWhisperSize,
+  loadWhisperModel,
+  whisperModelLabel,
+  whisperModelSizeBytes,
+  type WhisperBackend,
+  type WhisperLocalModelId,
+} from './whisperLocalConfig';
+import { getWhisperCacheStatus, syncWhisperReadyHints } from './whisperLocalModels';
+import { detectWhisperBackend, whisperBackendLabel } from './whisperLocalRuntime';
 import MicCheck from './MicCheck';
 
 export interface DisplayedVerse {
@@ -55,6 +70,19 @@ export default function ListenView() {
   const [typedInput, setTypedInput] = useState('');
   const [engine, setEngine] = useState<SpeechEngine>(() => loadSpeechEngine());
   const [groqConfig, setGroqConfig] = useState(() => loadGroqConfig());
+  const [whisperModel, setWhisperModel] = useState<WhisperLocalModelId>(() => loadWhisperModel());
+  const [whisperBackend, setWhisperBackend] = useState<WhisperBackend | null>(null);
+  const [whisperCache, setWhisperCache] = useState<{
+    modelId: WhisperLocalModelId;
+    backend: WhisperBackend;
+    ready: boolean;
+  } | null>(null);
+  const [whisperRefresh, setWhisperRefresh] = useState(0);
+  /** True after the user picks an engine on this page; blocks auto-selection from overriding it. */
+  const engineChosenRef = useRef(false);
+  const engineRef = useRef(engine);
+  engineRef.current = engine;
+  const listeningRef = useRef(false);
 
   const currentRef = useRef<DisplayedVerse | null>(null);
   currentRef.current = current;
@@ -188,9 +216,14 @@ export default function ListenView() {
     [emitReference],
   );
 
-  // Refresh the Groq key/model when returning from Settings (another tab or route).
+  // Refresh settings made in another tab (or while away) and re-check the
+  // offline Whisper model whenever this page regains focus.
   useEffect(() => {
-    const refresh = () => setGroqConfig(loadGroqConfig());
+    const refresh = () => {
+      setGroqConfig(loadGroqConfig());
+      setWhisperModel(loadWhisperModel());
+      setWhisperRefresh(n => n + 1);
+    };
     window.addEventListener('focus', refresh);
     window.addEventListener('storage', refresh);
     return () => {
@@ -208,16 +241,64 @@ export default function ListenView() {
     onFinal: handleFinal,
     onInterim: setInterim,
   });
+  const whisperLocalSpeech = useWhisperLocalRecognition({
+    modelId: whisperModel,
+    onFinal: handleFinal,
+    onInterim: setInterim,
+  });
 
+  // A different offline model means a different pipeline: stop the current one.
+  useEffect(() => {
+    whisperLocalSpeech.stop();
+  }, [whisperModel, whisperLocalSpeech.stop]);
+
+  const isWhisperLocal = engine === WHISPER_ENGINE;
   const isGroq = engine === GROQ_ENGINE;
-  const speech = isGroq ? groqSpeech : voskSpeech;
+  const speech = isWhisperLocal ? whisperLocalSpeech : isGroq ? groqSpeech : voskSpeech;
   const supported = speech.supported;
   const listening = speech.listening;
   const starting = speech.starting;
   const speechError = speech.error;
   const start = speech.start;
   const stop = speech.stop;
-  const groqWarning = isGroq ? groqSpeech.warning : null;
+  listeningRef.current = listening || starting;
+  const transcribing = isWhisperLocal ? whisperLocalSpeech.transcribing : isGroq ? groqSpeech.transcribing : false;
+  const speechWarning = isWhisperLocal ? whisperLocalSpeech.warning : isGroq ? groqSpeech.warning : null;
+
+  // Detect WebGPU/WebAssembly, verify cached models and keep the automatic
+  // engine preference in sync (a manual choice on this page always wins).
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const info = await detectWhisperBackend();
+      if (cancelled) return;
+      setWhisperBackend(info.backend);
+      try {
+        await syncWhisperReadyHints(info.backend);
+      } catch {
+        // Cache Storage unavailable — starting Whisper explains what is missing.
+      }
+      if (cancelled) return;
+      try {
+        const status = await getWhisperCacheStatus(loadWhisperModel(), info.backend);
+        if (!cancelled) {
+          setWhisperCache({ modelId: status.modelId, backend: status.backend, ready: status.ready });
+        }
+      } catch {
+        if (!cancelled) setWhisperCache(null);
+      }
+      if (cancelled || engineChosenRef.current || listeningRef.current) return;
+      const next = loadSpeechEngine();
+      if (next !== engineRef.current) {
+        setInterim('');
+        setNotice(null);
+        setEngine(next);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [whisperRefresh]);
 
   const handleMicToggle = () => {
     setNotice(null);
@@ -227,8 +308,10 @@ export default function ListenView() {
 
   const handleEngineChange = (next: SpeechEngine) => {
     if (next === engine) return;
+    engineChosenRef.current = true;
     voskSpeech.stop();
     groqSpeech.stop();
+    whisperLocalSpeech.stop();
     setInterim('');
     setNotice(null);
     setEngine(next);
@@ -289,10 +372,32 @@ export default function ListenView() {
   const errorText = speechError;
   const groqModelName = groqModelLabel(groqConfig.model);
   const hasGroqKey = groqConfig.apiKey.length > 0;
+  const whisperModelName = whisperModelLabel(whisperModel);
+  const whisperActiveBackend: WhisperBackend | null = isWhisperLocal
+    ? whisperLocalSpeech.backend ?? whisperBackend
+    : whisperBackend;
+  const whisperBackendName = whisperActiveBackend ? whisperBackendLabel(whisperActiveBackend) : null;
+  const whisperMissingNote =
+    isWhisperLocal && whisperCache !== null && whisperCache.modelId === whisperModel && !whisperCache.ready;
 
   let statusLabel = 'Not listening';
   let statusDetail = '';
-  if (isGroq) {
+  if (isWhisperLocal) {
+    if (listening) statusLabel = transcribing ? 'Listening — transcribing…' : 'Listening to the preacher';
+    else if (starting) {
+      statusLabel = whisperLocalSpeech.phase === 'loading-model' ? 'Loading offline Whisper…' : 'Opening microphone…';
+    }
+    const backendText = whisperBackendName ? ` on ${whisperBackendName}` : '';
+    statusDetail = !supported
+      ? 'Offline Whisper is not available here'
+      : listening
+        ? `On-device transcription (Whisper ${whisperModelName}${backendText}) — audio stays in this browser`
+        : starting
+          ? whisperLocalSpeech.phase === 'loading-model'
+            ? `Loading Whisper ${whisperModelName} into memory${backendText}… the first load takes a few seconds`
+            : `Opening the microphone for Whisper ${whisperModelName}…`
+          : `Whisper ${whisperModelName}${backendText} • offline, no API key or internet needed`;
+  } else if (isGroq) {
     if (listening) statusLabel = groqSpeech.transcribing ? 'Listening — transcribing…' : 'Listening to the preacher';
     else if (starting) statusLabel = 'Opening microphone…';
     statusDetail = supported
@@ -325,7 +430,7 @@ export default function ListenView() {
   const startButtonLabel = listening
     ? 'Stop listening'
     : starting
-      ? isGroq
+      ? isGroq || (isWhisperLocal && whisperLocalSpeech.phase !== 'loading-model')
         ? 'Cancel…'
         : 'Cancel loading…'
       : 'Start listening';
@@ -341,11 +446,19 @@ export default function ListenView() {
             <div className="engine-toggle" role="group" aria-label="Speech recognition engine">
               <button
                 type="button"
-                className={`engine-option ${!isGroq ? 'is-active' : ''}`}
-                aria-pressed={!isGroq}
+                className={`engine-option ${isWhisperLocal ? 'is-active' : ''}`}
+                aria-pressed={isWhisperLocal}
+                onClick={() => handleEngineChange(WHISPER_ENGINE)}
+              >
+                Whisper local <span className="engine-tag">Offline</span>
+              </button>
+              <button
+                type="button"
+                className={`engine-option ${!isWhisperLocal && !isGroq ? 'is-active' : ''}`}
+                aria-pressed={!isWhisperLocal && !isGroq}
                 onClick={() => handleEngineChange(VOSK_ENGINE)}
               >
-                Offline <span className="engine-tag">Vosk</span>
+                Vosk <span className="engine-tag">Fallback</span>
               </button>
               <button
                 type="button"
@@ -353,17 +466,29 @@ export default function ListenView() {
                 aria-pressed={isGroq}
                 onClick={() => handleEngineChange(GROQ_ENGINE)}
               >
-                Groq <span className="engine-tag">Whisper large-v3</span>
+                Groq <span className="engine-tag">Cloud</span>
               </button>
             </div>
             <p className="muted small engine-hint">
-              {isGroq
-                ? `Cloud transcription with Groq ${groqModelName}: speech clips are sent from this device to Groq (internet + API key required).`
-                : 'On-device transcription with Vosk: audio stays in this browser; the 41 MB English model downloads once.'}
+              {isWhisperLocal
+                ? `On-device transcription with Whisper ${whisperModelName}${whisperBackendName ? ` (${whisperBackendName})` : ''}: audio stays in this browser — nothing is uploaded, and no internet is needed while listening.`
+                : isGroq
+                  ? `Cloud transcription with Groq ${groqModelName}: speech clips are sent from this device to Groq (internet + API key required).`
+                  : 'On-device transcription with Vosk: audio stays in this browser; the 41 MB English model downloads once.'}
             </p>
             {isGroq && !hasGroqKey && (
               <p className="inline-note small-note">
-                Groq needs an API key. <Link to="/settings">Add it in Settings</Link> — or switch to Offline.
+                Groq needs an API key. <Link to="/settings">Add it in Settings</Link> — or switch to Offline Whisper / Vosk.
+              </p>
+            )}
+            {whisperMissingNote && whisperCache && (
+              <p className="inline-note small-note">
+                Offline Whisper ({whisperModelName}) isn’t downloaded for this browser yet.{' '}
+                <Link to="/settings" state={{ focus: 'offline-whisper' }}>
+                  Download it in Settings
+                </Link>{' '}
+                ({formatWhisperSize(whisperModelSizeBytes(whisperModel, whisperCache.backend))}, one time) — or switch
+                to Vosk.
               </p>
             )}
           </div>
@@ -389,19 +514,21 @@ export default function ListenView() {
 
           {!supported && (
             <p className="inline-note warn">
-              {isGroq
-                ? 'Groq Whisper needs microphone access, Web Audio and fetch on https:// or localhost. Open this page directly in a modern browser — or switch to Offline (Vosk).'
-                : 'Offline recognition needs Web Workers, WebAssembly, Web Audio and microphone access. Open this page directly in a modern browser on https:// or localhost — or type what was said below.'}
+              {isWhisperLocal
+                ? WHISPER_LOCAL_UNSUPPORTED_MESSAGE
+                : isGroq
+                  ? 'Groq Whisper needs microphone access, Web Audio and fetch on https:// or localhost. Open this page directly in a modern browser — or switch to Offline Whisper / Vosk.'
+                  : 'Offline recognition needs Web Workers, WebAssembly, Web Audio and microphone access. Open this page directly in a modern browser on https:// or localhost — or type what was said below.'}
             </p>
           )}
           {errorText && (
             <p className="inline-note warn" role="alert">{errorText}</p>
           )}
-          {groqWarning && listening && (
-            <p className="inline-note small-note" role="status">{groqWarning}</p>
+          {speechWarning && listening && (
+            <p className="inline-note small-note" role="status">{speechWarning}</p>
           )}
 
-          {!isGroq && voskSpeech.phase === 'loading-model' && (
+          {!isGroq && !isWhisperLocal && voskSpeech.phase === 'loading-model' && (
             <div
               className="model-progress"
               role="progressbar"
@@ -416,6 +543,16 @@ export default function ListenView() {
               />
             </div>
           )}
+          {isWhisperLocal && whisperLocalSpeech.phase === 'loading-model' && (
+            <div
+              className="model-progress"
+              role="progressbar"
+              aria-label="Loading offline Whisper model into memory"
+              aria-valuetext="Loading the downloaded model into memory"
+            >
+              <div className="model-progress-fill is-indeterminate" />
+            </div>
+          )}
 
           <MicCheck />
 
@@ -427,13 +564,15 @@ export default function ListenView() {
                 (listening
                   ? 'Listening… speak or read a reference aloud.'
                   : starting
-                    ? isGroq
-                      ? 'Opening microphone…'
-                      : 'Preparing speech recognition…'
+                    ? isWhisperLocal && whisperLocalSpeech.phase === 'loading-model'
+                      ? 'Loading the offline Whisper model…'
+                      : isGroq || isWhisperLocal
+                        ? 'Opening microphone…'
+                        : 'Preparing speech recognition…'
                     : 'Start listening, or type what was said below.')}
             </p>
             {listening && interim && <span className="interim-tag">interim</span>}
-            {isGroq && listening && groqSpeech.transcribing && (
+            {listening && transcribing && (
               <span className="interim-tag">transcribing clip…</span>
             )}
           </div>

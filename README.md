@@ -2,7 +2,7 @@
 
 **Live Scripture detection for preaching.** SermonPres listens to a preacher (or accepts typed/pasted text), detects spoken Bible references and topical verse suggestions, and displays the passage in KJV, WEB, NKJV, or your own preferred version — with a synced presenter/projector window.
 
-Reference detection, Bible lookup, history and presenter sync all run locally in the browser. There is no app backend and no account. Speech recognition can run **on-device with Vosk (offline)** or **in the cloud with Groq Whisper large-v3** using your own API key.
+Reference detection, Bible lookup, history and presenter sync all run locally in the browser. There is no app backend and no account. Speech recognition can run **on-device with Vosk (offline)**, **on-device with Whisper local (offline)** via Transformers.js + ONNX Runtime Web, or **in the cloud with Groq Whisper large-v3** using your own API key.
 
 ## Quick start
 
@@ -24,14 +24,25 @@ npm run preview
 
 | Area | What it does |
 | --- | --- |
-| **Listen** (`#/`) | Pick the speech engine (**Offline — Vosk** or **Groq — Whisper large-v3**), start/stop continuous listening with explicit starting/transcribing states, run a **Mic check** to choose an input and watch a live level meter, see the transcript under "Heard", type or paste text as a fallback, and view the current verse card plus the session's recent verses. Switch translation from the header of the stage. |
+| **Listen** (`#/`) | Pick the speech engine (**Offline — Vosk**, **Whisper local — Offline** or **Groq — Whisper large-v3**), start/stop continuous listening with explicit starting/transcribing states, run a **Mic check** to choose an input and watch a live level meter, see the transcript under "Heard", type or paste text as a fallback, and view the current verse card plus the session's recent verses. Switch translation from the header of the stage. |
 | **Presenter** (`#/present`) | A full-screen, large-type projector view opened via **Open Presenter ↗** or `window.open`. Syncs live over `BroadcastChannel`. `Space` blanks the screen, `↑/↓` or `+/-` resize text, `0` resets. Appearance (background, text/accent colors, font size) is configurable in Settings and updates live. |
 | **History** (`#/history`) | Timestamped verse detections (spoken references and suggested topics), stored in this browser, with per-item delete and clear all. |
 | **Settings** (`#/settings`) | Choose the active translation, add a Groq API key and Whisper model, connect API.Bible for NKJV/other licensed versions, import a Bible file, configure presenter appearance, and review speech diagnostics and listening notes. |
 
 ### Speech recognition engines
 
-Pick the engine at the top of the Listen page. The choice is remembered in this browser. If no engine choice has been saved yet, Groq is selected automatically when a Groq API key exists; otherwise Offline (Vosk) is used. Switching engines stops whichever engine was running.
+Pick the engine at the top of the Listen page. The choice is remembered in this browser. If no engine choice has been saved yet, **Whisper local** is selected automatically once its model is downloaded for this browser; otherwise Groq when a Groq API key exists; otherwise Offline (Vosk) is used. Switching engines stops whichever engine was running. A manual choice always wins — Whisper local never silently switches away from Vosk or Groq.
+
+**Whisper local — Offline**
+
+- Runs OpenAI's Whisper (Base English or Small English) entirely on-device through Transformers.js + ONNX Runtime Web — WebGPU when the browser offers it, WebAssembly otherwise. No audio leaves the browser; nothing is uploaded; no internet or API key is needed while listening.
+- The model downloads once from Hugging Face into this browser's Cache Storage (**Base English ~168 MB WebGPU / ~80 MB WebAssembly; Small English ~412 MB WebGPU / ~252 MB WebAssembly**) and stays until you remove it in **Settings → Offline Whisper**. A paused download resumes from finished files, and progress is shown while downloading.
+- Use **Settings → Offline Whisper** to pick the model, check/download status, optionally download the WebAssembly fallback (for WebGPU browsers), or remove the model. Diagnostics show the active backend (WebGPU/WebAssembly), WASM thread count and whether cross-origin isolation headers are present (they are on production via `vercel.json`).
+- Chunks wait a little longer for silence than Groq so "John chapter 3 … verse 16" spoken with a short pause stays in one clip. Whisper isn't streaming, so expect a few seconds of delay after a phrase; while a clip is transcribing, the status pill shows "Listening — transcribing…".
+- Needs a secure context (`https://` or `localhost`), microphone permission, WebAssembly and Web Audio. The WebAssembly build runs single-threaded unless the app is served with cross-origin isolation headers.
+- **Accuracy:** transcribed and verified on standard phrasing ("John three sixteen", "Turn with me to John chapter 3 verse 16"), hard book names (Habakkuk, Deuteronomy, Ecclesiastes, 1 Corinthians), multi-reference sentences, noisy variants and a no-reference control clip. Base English is the default; Small English is selectable in Settings for harder book names and background noise but needs a fast GPU to keep up in real time.
+- **Failures are explicit:** model load and each clip have watchdogs (~2 minutes and ~75 s), every failure gives a clear message pointing at Settings or Vosk, **Stop listening** cancels an in-flight load or returns to idle immediately, and typed input always works regardless of engine state.
+- WebGPU → WebAssembly fallback: if WebGPU fails at load or mid-transcription, Whisper retries once on the quantised WebAssembly build if it's downloaded (add it under Settings → Offline Whisper).
 
 **Offline — Vosk**
 
@@ -138,6 +149,7 @@ Notes:
 ### If listening does not start
 
 - **Offline (Vosk):** the status shows "Loading offline speech model… n%" while the 41 MB model downloads and initializes, then "Opening microphone…" and "Listening to the preacher". Loading has a 45-second watchdog and can be cancelled with **Cancel loading…**. A missing model file, unsupported browser, blocked microphone, missing/busy device and mid-session disconnect are each reported with an explanation.
+- **Whisper local:** if its model isn't downloaded yet, a note on the Listen page links to Settings → Offline Whisper; click Download there (the download can be cancelled and resumed). Model load and each transcription clip each have a watchdog with a clear message pointing at Settings or Vosk.
 - **Groq (Whisper):** if no key is saved, a note on the Listen page links to Settings and clicking Start explains the missing key. Offline state is checked before starting. Network errors, timeouts and 5xx responses retry twice and then report clearly; a rejected key (401/403) stops listening immediately.
 - **Settings → Speech diagnostics** shows the browser, whether the Vosk offline engine is supported and its model file is reachable, whether a Groq key is saved and which model is selected, whether `api.groq.com` is reachable, microphone permission state, the number of audio inputs, online status, secure-context status and whether the page is inside an iframe. **Run diagnostics** refreshes it; **Copy report** puts a plain-text summary on the clipboard for troubleshooting.
 - Typical causes and fixes:
@@ -149,7 +161,7 @@ Notes:
 
 ## Browser support
 
-- **Live microphone:** verified end-to-end in desktop Chrome (159) on `localhost` with a TTS audio clip fed through a fake microphone. Vosk transcribed and displayed John 3:16 on-device; Groq Whisper large-v3 transcribed two phrases ("Turn with me to John chapter 3 verse 16" and "And then Romans chapter 8 verse 28") and displayed both verse cards. Both engines need `https://` or `localhost`, `getUserMedia` and Web Audio; Vosk additionally needs Web Workers and WebAssembly, while Groq needs `fetch` and FormData.
+- **Live microphone:** verified end-to-end in desktop Chrome (159) on `localhost` with a TTS audio clip fed through a fake microphone. Vosk transcribed and displayed John 3:16 on-device; Whisper local transcribed "John chapter 3 verse 16" and hard-book clips ("Habakkuk chapter 2 verse 4", "Deuteronomy chapter 6 verse 5") on-device (WebGPU) with base.en; Groq Whisper large-v3 transcribed two phrases ("Turn with me to John chapter 3 verse 16" and "And then Romans chapter 8 verse 28") and displayed both verse cards. All engines need `https://` or `localhost`, `getUserMedia` and Web Audio; Whisper local additionally needs WebAssembly and Cache Storage; Vosk additionally needs Web Workers and WebAssembly; Groq needs `fetch` and FormData.
 - **Fallback:** In any browser (or offline), type or paste what the preacher said into the box on the Listen page — detection is identical.
 - **Mic check:** Needs `navigator.mediaDevices` (Chrome, Edge, Firefox, Safari on `https://` or `localhost`). The level meter measures input locally; the test clip is not recorded or sent anywhere.
 - **Presenter window:** `BroadcastChannel`; works across tabs/windows of the same origin. The presenter sends a sync request on load and on focus, so it catches up to the current verse.
@@ -158,7 +170,7 @@ Notes:
 ## Scripts & tests
 
 ```bash
-npm test               # vitest run — 165 tests across 9 files
+npm test               # vitest run — ~197 tests across 13 files
 npm run test:watch
 npm run build          # tsc + vite build
 npm run bible:index
@@ -174,6 +186,10 @@ npm run bible:verify   # structural check of bundled KJV/WEB files
 - `src/features/speech/transcriptText.test.ts` — 5 tests for boundary overlap deduplication.
 - `src/features/speech/groqConfig.test.ts` — 9 tests for stored config parsing, model labels and prompt construction under the character cap.
 - `src/features/speech/groqClient.test.ts` — 11 tests for multipart transcription requests, API error details, `Retry-After`, key verification, retryability and user-facing error messages.
+- `src/features/speech/whisperLocalConfig.test.ts` — 8 tests for pinned model definitions, file URLs and sizes, localStorage model/ready-hint choices.
+- `src/features/speech/whisperLocalModels.test.ts` — 10 tests for cache status, resume after interruption, abort without partials, size validation, network/HTTP/storage errors, download and removal of all model files.
+- `src/features/speech/whisperLocalText.test.ts` — 6 tests for Whisper annotation cleanup, missing-model messages and error explanations.
+- `src/features/speech/speechEngines.test.ts` — 8 tests for engine validation/labeling and auto-select precedence (ready Whisper model → Groq key → Vosk).
 
 ## Project layout
 

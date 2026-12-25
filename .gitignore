@@ -4,3 +4,5 @@ dist
 .DS_Store
 
 .vercel
+# Generated before dev/build by scripts/copy-ort-wasm.mjs (ONNX Runtime Web runtime)
+public/ort
